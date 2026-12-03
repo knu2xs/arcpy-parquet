@@ -1,38 +1,30 @@
 ---
 title: Home
 ---
-# ArcPy Parquet 0.3.0 Documentation
+# arcpy-parquet 1.0.0
 
-ArcPy Parquet provides conversion between ArcGIS Pro feature classes and Parquet datasets,
-with GeoParquet as the default spatial data standard. While ArcGIS Pro can read Parquet
-directly, built-in support is limited for many partitioned and sharded layouts. Reading 
-and importing requires multiple steps, and exporting partitioneda and sharded data is 
-not possible.
+`arcpy-parquet` converts ArcGIS feature classes to Parquet/GeoParquet datasets
+and imports Parquet/GeoParquet files or datasets into ArcGIS feature classes.
+It supports bounded batches, Hive partitioning, explicit geometry selection,
+CRS projection, and non-destructive defaults for existing outputs.
 
-ArcPy Parquet addresses these issues. It is designed for working with large, distributed, 
-hive-style Parquet datasets.
+The package can be imported without ArcPy for metadata-only operations.
+Conversion requires a supported ArcGIS environment and valid Esri licensing;
+ArcPy is supplied by ArcGIS and is not installed from pip.
 
-ArcPy Parquet is comprised of an installable Python package located in `./src` along with 
-an ArcGIS Python Toolbox, which can be used in ArcGIS Pro.
+Install from a specific, immutable commit:
 
-1. **ArcGIS Pro users**: start with [ArcGIS Pro Toolbox](toolbox.md).
-2. **Python developers**: go to [ArcPy Parquet Python API](api.md).
+```shell
+python -m pip install "git+https://github.com/knu2xs/arcpy-parquet.git@<full-commit-sha>"
+```
 
-If you download the entire ArcPy Parquet repository to your local machine, and keep all the 
-downloaded assets together in the same location, you do not need to customize your Python 
-configuration at all. The toolbox knows how to find the Python package relative to itself, 
-and will include all functionality.
+For H3 support, install the optional extra:
 
-## API Surface
+```shell
+python -m pip install "arcpy-parquet[h3] @ git+https://github.com/knu2xs/arcpy-parquet.git@<full-commit-sha>"
+```
 
-If you are more interested in using this functionality as part of a Python workflow, you can 
-use the `arcpy_parquet` package directly. The package is included in the `src/arcpy_parquet/`
-directory. 
-
-In the root of the repository, there is a `pyproject.toml` file that defines the 
-package and its dependencies. This means you can install the package directly after downloading
-or simply by using pip install directly from the git repository 
-(`pip install git+https://github.com/knu2xs/arcpy-parquet.git`).
-
-- [`features_to_parquet`](api.md#arcpy_parquet.features_to_parquet)
-- [`parquet_to_features`](api.md#arcpy_parquet.parquet_to_features)
+Start with the [ArcGIS Pro Toolbox](toolbox.md) or the
+[Python API](api.md). The root [README](https://github.com/knu2xs/arcpy-parquet/blob/main/README.md)
+contains the full installation guide, examples, output behavior, and
+0.3.x-to-1.0.0 migration instructions.

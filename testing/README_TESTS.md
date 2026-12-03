@@ -1,161 +1,68 @@
-# Parquet to Feature Class Test Suite
+# Test procedure
 
-## Overview
+The test suite separates ArcPy-free unit tests from integration tests that
+create real temporary geodatabases and feature classes.
 
-This test suite provides comprehensive testing for the `parquet_to_features` function, covering all supported geometry formats, error handling, and edge cases.
+## Requirements
 
-## Test Organization
+- A supported ArcGIS Pro Python environment with an available ArcPy module and
+  valid Esri licensing for integration tests.
+- `pyarrow`, `pandas`, `tqdm`, and `pytest` installed in that environment.
+- The optional `h3` dependency is needed only for H3 tests.
 
-### New GeoParquet API Tests
-- `test_geoparquet_api.py`: Public API export and validation behavior for the new conversion functions
-- `test_geoparquet_roundtrip.py`: Roundtrip and partitioned export behavior checks
-- `test_compat_deprecations.py`: Deprecation warning behavior for legacy entry points
+ArcPy and Esri licensing are provided by ArcGIS; do not install ArcPy from pip.
+Run all commands from the repository root using the Python executable for the
+licensed ArcGIS environment.
 
-### GeoParquet Format Tests
-- `test_geoparquet_point`: Basic point geometry conversion
-- `test_geoparquet_polyline`: LineString geometry conversion
-- `test_geoparquet_polygon`: Polygon geometry conversion
-- `test_geoparquet_multiple_geometries`: Handling multiple geometry columns (uses only primary)
-- `test_geoparquet_different_spatial_reference`: Various spatial references (WGS84, Web Mercator)
-- `test_geoparquet_sample_count`: Partial data import using sample_count
-- `test_geoparquet_no_spatial_index`: Skip spatial index building
-- `test_geoparquet_no_compact`: Skip geodatabase compacting
+## Run offline tests
 
-### COORDINATES Format Tests
-- `test_coordinates_basic`: Basic coordinate column conversion
-- `test_coordinates_custom_columns`: Custom X/Y column names
-- `test_coordinates_sample_count`: Partial import with coordinates
+These tests do not require ArcPy or an Esri license:
 
-### H3 Format Tests
-- `test_h3_basic`: Basic H3 index conversion
-- `test_h3_custom_column`: Custom H3 column names
-
-### Error Handling Tests
-- `test_geoparquet_missing_metadata`: Error when GeoParquet metadata is absent
-- `test_geoparquet_invalid_geometry_column`: Error when geometry column doesn't exist
-- `test_coordinates_missing_column`: Error when coordinate columns are missing
-- `test_coordinates_invalid_type`: Error when coordinate columns are not numeric
-- `test_coordinates_wrong_format`: Error when geometry_column is not a list/tuple
-- `test_h3_missing_column`: Error when H3 column doesn't exist
-- `test_h3_no_column_provided`: Error when H3 column parameter is not provided
-- `test_invalid_geometry_format`: Error when invalid geometry format specified
-
-### Real Data Tests
-- `test_example_geoparquet_dataset`: Uses sample GeoParquet from project
-- `test_coordinates_with_schema`: Uses sample coordinate data with schema file
-
-### Schema and Complex Type Tests
-- `test_complex_data_types`: Arrays and structs converted to strings
-- `test_long_string_fields`: Proper handling of long string fields
-
-### Integration Tests
-- `test_roundtrip_geoparquet`: Feature Class → GeoParquet → Feature Class
-- `test_partitioned_dataset`: Converting entire partitioned dataset
-- `test_specific_partition`: Converting specific partition only
-
-## Dependencies
-
-### Required
-- `arcpy`: ArcGIS Python API
-- `pandas`: Data manipulation
-- `pyarrow`: Parquet file handling
-- `pytest`: Test framework
-
-### Optional
-- `h3`: Required for H3 format tests
-  - H3 tests will be skipped if not installed
-
-## Running Tests
-
-### Run all tests
-```bash
-pytest testing/test_parquet_to_features.py -v
+```shell
+python -m pytest testing/unit -v
 ```
 
-### Run specific test category
-```bash
-# GeoParquet tests only
-pytest testing/test_parquet_to_features.py -v -k "geoparquet"
+## Run licensed integration tests
 
-# COORDINATES tests only
-pytest testing/test_parquet_to_features.py -v -k "coordinates"
-
-# H3 tests only
-pytest testing/test_parquet_to_features.py -v -k "h3"
-
-# Error handling tests only
-pytest testing/test_parquet_to_features.py -v -k "error or missing or invalid"
+```shell
+python -m pytest testing/integration -v
 ```
 
-### Run specific test
-```bash
-pytest testing/test_parquet_to_features.py::test_geoparquet_point -v
+The integration fixtures create and remove temporary file geodatabases and
+real point, polyline, and polygon feature classes. Tests generate their own
+Parquet inputs and outputs; sample data in `data/sample/` is not required.
+Coverage includes conversion in both directions, CRS projection/assumption,
+field selection, SQL filters, nullable values, secondary geometry selection,
+centroids, Hive partitions, batch boundaries, named parts, append/overwrite,
+metadata errors, and schema-file imports.
+
+Tests that specifically exercise the optional H3 dependency are skipped only
+when `h3-py` is not installed. Install the project extra in the licensed
+environment to run them:
+
+```shell
+python -m pip install ".[h3]"
 ```
 
-### Show test coverage
-```bash
-pytest testing/test_parquet_to_features.py --cov=arcpy_parquet --cov-report=html
+## Build and validate an install
+
+In a clean Python environment with the build frontend available:
+
+```shell
+python -m build
+python -m pip install --no-deps dist/arcpy_parquet-1.0.0-py3-none-any.whl
+python -m pip check
+python -m pytest testing/unit -v
 ```
 
-## Test Data
+To validate installation from GitHub, replace the placeholder with a full,
+immutable commit SHA:
 
-Tests use a combination of:
-1. **Dynamically created test data**: Helper functions create temporary Parquet files for testing
-2. **Sample data**: Located in `data/sample/` directory (some tests skip if not available)
+```shell
+python -m pip install "git+https://github.com/knu2xs/arcpy-parquet.git@<full-commit-sha>"
+python -m pip check
+```
 
-### Helper Functions
-- `create_test_geoparquet()`: Creates GeoParquet files with various geometry types
-- `create_test_coordinates_parquet()`: Creates Parquet with coordinate columns
-- `create_test_h3_parquet()`: Creates Parquet with H3 indices
-- `validate_feature_class()`: Validates output feature class properties
-
-## Test Fixtures
-
-Defined in `conftest.py`:
-- `tmp_dir`: Session-scoped temporary directory
-- `tmp_pqt`: Function-scoped temporary Parquet directory
-- `tmp_gdb`: Session-scoped temporary file geodatabase
-
-## Expected Behavior
-
-### GeoParquet Format
-- Primary geometry column is used for features
-- All geometry columns (including secondary) are excluded from attribute fields
-- Spatial reference is read from GeoParquet metadata
-- Multiple geometry types handled appropriately
-
-### COORDINATES Format
-- Two numeric columns required (X, Y)
-- Creates Point features
-- Validates column existence and numeric types
-- Warns if used on GeoParquet data
-
-### H3 Format
-- Single H3 index column required
-- Creates Polygon features from H3 cells
-- Validates column existence
-- Warns if used on GeoParquet data
-
-## Known Limitations
-
-1. Complex data types (arrays, structs) are converted to strings
-2. GeoParquet uses WKB internally, but export selection should use `geometry_format="GEOPARQUET"` (not `WKB`)
-3. H3 format requires the `h3` package to be installed
-
-## Troubleshooting
-
-### Tests skip with "h3 package not installed"
-Install h3: `pip install h3`
-
-### "Sample data not available" messages
-Some tests require sample data in `data/sample/`. These tests will skip if the data is not present.
-
-## Contributing
-
-When adding new tests:
-1. Follow the naming convention: `test_<format>_<feature>`
-2. Use appropriate fixtures (`tmp_gdb`, `tmp_pqt`)
-3. Add skipif decorators for optional dependencies
-4. Document expected behavior in docstring
-5. Use helper functions for validation
-
+The GitHub workflow builds the sdist and wheel, installs the wheel in a clean
+environment, checks dependencies, and runs the offline tests. A release
+candidate must additionally pass the full licensed integration command above.

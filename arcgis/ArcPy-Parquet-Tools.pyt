@@ -18,7 +18,12 @@ if importlib.util.find_spec("arcpy_parquet") is None:
     else:
         sys.path.insert(0, str(dir_src))
 
-from arcpy_parquet import create_schema_file, features_to_parquet, parquet_to_features
+from arcpy_parquet import (
+    create_schema_file,
+    features_to_parquet,
+    get_geometry_columns,
+    parquet_to_features,
+)
 from arcpy_parquet.utils._pyt import deactivate_parameter
 from arcpy_parquet.utils._pyarrow import get_partition_strings
 
@@ -125,6 +130,7 @@ class FeatureClassToParquet(object):
             partition_columns=partition_cols,
             geometry_format=geometry_format,
             batch_size=300000,
+            overwrite=arcpy.env.overwriteOutput,
         )
 
         return
@@ -191,15 +197,43 @@ class GeoparquetToFeatureClass(object):
         )
         h3_col.filter.type = "ValueList"
 
+        geometry_column = arcpy.Parameter(
+            name="geometry_column",
+            displayName="GeoParquet Geometry Column (default: primary)",
+            datatype="GPString",
+            direction="Input",
+            category="Advanced",
+            parameterType="Optional",
+            enabled=False,
+        )
+        geometry_column.filter.type = "ValueList"
+
         sptl_ref = arcpy.Parameter(
             name="sptl_ref",
-            displayName="Spatial Reference",
+            displayName="Source Spatial Reference (assign; do not transform)",
             direction="Input",
             datatype="GPSpatialReference",
             parameterType="Optional",
             category="Advanced",
         )
-        sptl_ref.value = arcpy.SpatialReference(4326).exportToString()
+
+        output_sptl_ref = arcpy.Parameter(
+            name="output_sptl_ref",
+            displayName="Output Spatial Reference (transform)",
+            direction="Input",
+            datatype="GPSpatialReference",
+            parameterType="Optional",
+            category="Advanced",
+        )
+
+        transformation = arcpy.Parameter(
+            name="transformation",
+            displayName="Geographic Transformation",
+            direction="Input",
+            datatype="GPString",
+            parameterType="Optional",
+            category="Advanced",
+        )
 
         out_fc_pth = arcpy.Parameter(
             name="out_fc_pth",
@@ -220,17 +254,6 @@ class GeoparquetToFeatureClass(object):
             enabled=False
         )
         partition.filter.type = "ValueList"
-
-        # geom_col = arcpy.Parameter(
-        #     name="geom_col",
-        #     displayName="Geometry Column",
-        #     datatype="GPString",
-        #     direction="Input",
-        #     category="Advanced",
-        #     parameterType="Optional",
-        #     enabled=False,
-        # )
-        # geom_col.filter.type = "ValueList"
 
         build_idx = arcpy.Parameter(
             name="build_idx",
@@ -286,6 +309,9 @@ class GeoparquetToFeatureClass(object):
             smpl,
             smpl_cnt,
             schema_file_pth,
+            geometry_column,
+            output_sptl_ref,
+            transformation,
         ]
 
         return param_lst
@@ -312,6 +338,9 @@ class GeoparquetToFeatureClass(object):
             smpl,
             smpl_cnt,
             schema_file_pth,
+            geometry_column,
+            output_sptl_ref,
+            transformation,
         ) = parameters
 
         # pre-populate the output name
@@ -366,7 +395,7 @@ class GeoparquetToFeatureClass(object):
             smpl_cnt.enabled = False
 
         # variables to hold defaults
-        geom_col_value, x_col_value, y_col_value, h3_col_value = None, None, None, None
+        x_col_value, y_col_value, h3_col_value = None, None, None
 
         # if an input parquet dataset is provided,
         if pqt_pth.altered:
@@ -375,20 +404,12 @@ class GeoparquetToFeatureClass(object):
             pqt_ds = pq.ParquetDataset(pqt_pth.valueAsText)
             col_lst = pqt_ds.schema.names
 
-            # populate column lists for column parameter inputs
-            # geom_col.filter.list = col_lst
             x_col.filter.list = col_lst
             y_col.filter.list = col_lst
             h3_col.filter.list = col_lst
 
             # search for some logical defaults
             for col in col_lst:
-
-                # provide default for finding well known binary
-                if "wkb" in col.lower():
-                    geom_col_value = col
-
-                # set a default if wkb in input column name string
                 if col.lower() in ["x", "lon", "longitude"]:
                     x_col_value = col
 
@@ -405,6 +426,8 @@ class GeoparquetToFeatureClass(object):
 
             # if geometry type modified to coordinates, update input geometry columns for changes
             if geom_type.value == "COORDINATES":
+                sptl_ref.enabled = True
+                sptl_ref.parameterType = "Optional"
 
                 x_col.parameterType = "Required"
                 x_col.enabled = True
@@ -416,28 +439,39 @@ class GeoparquetToFeatureClass(object):
                 if y_col.value is None:
                     y_col.value = y_col_value
 
-                # for param in (geom_col, h3_col):
-                #     deactivate_parameter(param)
+                deactivate_parameter(geometry_column)
+                deactivate_parameter(h3_col)
 
             elif geom_type.value == "H3":
+                deactivate_parameter(sptl_ref)
 
                 h3_col.parameterType = "Required"
                 h3_col.enabled = True
                 if h3_col.value is None:
                     h3_col.value = h3_col_value
 
-                # for param in (geom_col, x_col, y_col):
-                #     deactivate_parameter(param)
+                deactivate_parameter(geometry_column)
+                deactivate_parameter(x_col)
+                deactivate_parameter(y_col)
 
             else:
-
-                # geom_col.parameterType = "Required"
-                # geom_col.enabled = True
-                # if geom_col.value is None:
-                #     geom_col.value = geom_col_value
-
+                sptl_ref.enabled = True
+                sptl_ref.parameterType = "Optional"
                 for param in (x_col, y_col, h3_col):
                     deactivate_parameter(param)
+                geometry_column.enabled = True
+                geometry_column.parameterType = "Optional"
+                if pqt_pth.valueAsText:
+                    try:
+                        geometry_columns = get_geometry_columns(
+                            pqt_pth.valueAsText
+                        )
+                    except (OSError, ValueError) as error:
+                        geometry_column.setErrorMessage(str(error))
+                    else:
+                        geometry_column.filter.list = geometry_columns
+                        if geometry_column.valueAsText not in geometry_columns:
+                            geometry_column.value = geometry_columns[0]
 
         # if following convention with schema in a nearby directory, when parquet path is provided, search for schema
         if pqt_pth.altered:
@@ -481,13 +515,22 @@ class GeoparquetToFeatureClass(object):
         smpl = parameters[9].value
         smpl_cnt = parameters[10].valueAsText
         schema_file_pth = parameters[11].valueAsText
+        geometry_column = parameters[12].valueAsText
+        output_sptl_ref = parameters[13].value
+        transformation = parameters[14].valueAsText
 
         if geom_type == "COORDINATES":
-            geometry_column = [x_col, y_col]
+            coordinate_columns = (x_col, y_col)
+            selected_geometry_column = None
+            selected_h3_column = None
         elif geom_type == "H3":
-            geometry_column = h3_col
+            coordinate_columns = None
+            selected_geometry_column = None
+            selected_h3_column = h3_col
         else:
-            geometry_column = None
+            coordinate_columns = None
+            selected_geometry_column = geometry_column or None
+            selected_h3_column = None
 
         sample_count = int(smpl_cnt) if smpl else None
         schema_path = Path(schema_file_pth) if schema_file_pth else None
@@ -496,12 +539,17 @@ class GeoparquetToFeatureClass(object):
             parquet_path=pqt_pth,
             output_feature_class=out_fc_pth,
             schema_file=schema_path,
-            spatial_reference=sptl_ref,
             geometry_format=geom_type,
             parquet_partitions=partition,
-            geometry_column=geometry_column,
+            geometry_column=selected_geometry_column,
+            coordinate_columns=coordinate_columns,
+            h3_column=selected_h3_column,
+            source_spatial_reference=sptl_ref,
+            output_spatial_reference=output_sptl_ref,
+            transformation=transformation or None,
             sample_count=sample_count,
             build_spatial_index=build_idx,
+            overwrite=arcpy.env.overwriteOutput,
         )
 
         return

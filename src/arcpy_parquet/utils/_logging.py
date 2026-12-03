@@ -14,9 +14,12 @@ Version: 1.0.0
 
 import logging
 from pathlib import Path
-from typing import Union, Optional
+from typing import TYPE_CHECKING, Union, Optional
 
 from .__main__ import has_arcpy
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 __all__ = ["get_logger", "format_pandas_for_logging"]
 
@@ -49,7 +52,17 @@ class ArcpyHandler(logging.Handler):
     # since everything goes through ArcPy methods, we do not need a message line terminator
     terminator = ""
 
-    def __init__(self, level: Union[int, str] = 10):
+    def __init__(
+        self: logging.Handler, level: Union[int, str] = 10
+    ) -> None:
+        """Create a logging handler that forwards records to ArcPy.
+
+        Args:
+            level: Minimum logging level accepted by the handler.
+
+        Raises:
+            EnvironmentError: If ArcPy is unavailable.
+        """
         # throw logical error if arcpy not available
         if not has_arcpy:
             raise EnvironmentError(
@@ -60,7 +73,9 @@ class ArcpyHandler(logging.Handler):
         # call the parent to cover rest of any potential setup
         super().__init__(level=level)
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def emit(
+        self: logging.Handler, record: logging.LogRecord
+    ) -> None:
         """
         Args:
             record: Record containing all information needed to emit a new logging event.
@@ -129,7 +144,15 @@ def get_logger(
 
     """
     # ensure valid logging level
-    log_str_lst = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL", "WARN", "FATAL"]
+    log_str_lst = [
+        "DEBUG",
+        "INFO",
+        "WARNING",
+        "ERROR",
+        "CRITICAL",
+        "WARN",
+        "FATAL",
+    ]
     log_int_lst = [0, 10, 20, 30, 40, 50]
 
     if not isinstance(level, (str, int)):
@@ -183,23 +206,26 @@ def get_logger(
 
 
 def format_pandas_for_logging(
-    pandas_df: "pd.DataFrame", title: str, line_tab_prefix="\t\t"
+    pandas_df: "pd.DataFrame",
+    title: str,
+    line_tab_prefix: str = "\t\t",
 ) -> str:
-    """
-    Helper function facilitating outputting a :class:`Pandas DataFrame<pandas.DataFrame>` into a logfile. This function only
-        formats the data frame into text for output. It should be used in conjunction with a logging method.
+    """Format a pandas DataFrame as text for logging.
 
     ``` python
     logging.info(format_pandas_for_logging(df, title='Summary Statistics'))
     ```
 
     Args:
-        pandas_df: Pandas ``DataFrame`` to be converted to a string and included in the logfile.
-        title: String title describing the data frame.
-        line_tab_prefix: Optional string comprised of tabs (``\\t\\t``) to prefix each line with providing indentation.
-    """
-    import pandas as pd
+        pandas_df: DataFrame to include in the log output.
+        title: Heading describing the data frame.
+        line_tab_prefix: Text prefixed to each formatted row.
 
-    log_str = line_tab_prefix.join(pandas_df.to_string(index=False).splitlines(True))
+    Returns:
+        A title and formatted table string.
+    """
+    log_str = line_tab_prefix.join(
+        pandas_df.to_string(index=False).splitlines(True)
+    )
     log_str = f"{title}:\n{line_tab_prefix}{log_str}"
     return log_str

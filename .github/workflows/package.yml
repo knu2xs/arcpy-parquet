@@ -1,0 +1,32 @@
+name: Package
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build tools
+        run: python -m pip install --upgrade build pytest
+      - name: Build source and wheel distributions
+        run: python -m build --sdist --wheel --outdir dist
+      - name: Install wheel into a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/package-env"
+          "$RUNNER_TEMP/package-env/bin/python" -m pip install dist/*.whl
+      - name: Verify installed package and dependencies
+        run: |
+          "$RUNNER_TEMP/package-env/bin/python" -m pip check
+          "$RUNNER_TEMP/package-env/bin/python" -c "import arcpy_parquet; from arcpy_parquet import ArcPyUnavailableError; assert arcpy_parquet.__version__ == '1.0.0'"
+          "$RUNNER_TEMP/package-env/bin/python" -m pip install pytest
+      - name: Run offline tests
+        run: "$RUNNER_TEMP/package-env/bin/python" -m pytest testing/unit -q

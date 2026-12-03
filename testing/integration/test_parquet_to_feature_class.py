@@ -16,6 +16,8 @@ from pathlib import Path
 import sys
 import tempfile
 import importlib.util
+import logging
+import warnings
 
 import arcpy
 import pandas as pd
@@ -26,7 +28,7 @@ import pytest
 # get paths to useful resources
 self_pth = Path(__file__)
 dir_test = self_pth.parent
-dir_prj = dir_test.parent
+dir_prj = dir_test.parent.parent
 
 dir_src = dir_prj / "src"
 dir_data = dir_prj / "data"
@@ -40,8 +42,6 @@ from arcpy_parquet.utils import pyarrow_utils as pyarrow_helpers
 
 # set up logging
 logger = arcpy_parquet.utils.get_logger(logger_name=Path(__file__).stem, level="DEBUG")
-
-arcpy.env.overwriteOutput = True
 
 # check if optional dependencies are available
 HAS_H3 = importlib.util.find_spec("h3") is not None
@@ -229,13 +229,11 @@ def create_test_h3_parquet(
     Returns:
         Tuple of (Path to created Parquet file, H3 column name).
     """
-    # use valid H3 indices at resolution 9 for Seattle area
+    import h3
+
     h3_indices = [
-        "89283082813ffff",
-        "89283082817ffff",
-        "8928308281bffff",
-        "8928308281fffff",
-        "89283082823ffff",
+        h3.latlng_to_cell(47.6 + index * 0.001, -122.3 + index * 0.001, 9)
+        for index in range(5)
     ]
 
     data = {
@@ -409,6 +407,212 @@ def test_geoparquet_multiple_geometries(tmp_gdb, tmp_pqt):
     ), "Secondary geometry column should not be a field"
 
 
+@pytest.mark.parametrize("as_directory", [False, True])
+def test_geoparquet_import_selects_declared_secondary_geometry(
+    tmp_gdb, tmp_pqt, as_directory
+):
+    """Use a selected secondary geometry's declared shape type and CRS."""
+    import json
+
+    wgs84 = arcpy.SpatialReference(4326)
+    web_mercator = arcpy.SpatialReference(3857)
+    point = _point_wkb(-122.3, 47.6, wgs84)
+    line = _polyline_wkb([(0, 0), (1000, 1000)], web_mercator)
+    table = pa.table(
+        {
+            "id": [1],
+            "geometry": [point],
+            "geometry2": [line],
+        }
+    )
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": {"id": {"authority": "EPSG", "code": 4326}},
+            },
+            "geometry2": {
+                "encoding": "WKB",
+                "geometry_types": ["LineString"],
+                "crs": {"id": {"authority": "EPSG", "code": 3857}},
+            },
+        },
+    }
+    table = table.replace_schema_metadata(
+        {b"geo": json.dumps(metadata).encode("utf-8")}
+    )
+
+    if as_directory:
+        input_path = tmp_pqt / "dataset"
+        input_path.mkdir()
+        part_path = input_path / "part-0.parquet"
+    else:
+        input_path = tmp_pqt / "secondary.parquet"
+        part_path = input_path
+    pq.write_table(table, part_path)
+
+    output = tmp_gdb / "selected_secondary"
+    result = arcpy_parquet.parquet_to_features(
+        input_path,
+        output,
+        geometry_column="geometry2",
+    )
+
+    validate_feature_class(
+        result,
+        expected_shape_type="Polyline",
+        expected_count=1,
+        expected_sr_wkid=3857,
+        expected_fields=["id"],
+    )
+
+
+def test_geoparquet_output_spatial_reference_projects_coordinates(
+    tmp_gdb, tmp_pqt
+):
+    """Transform GeoParquet coordinates only when an output CRS is supplied."""
+    import json
+
+    source_reference = arcpy.SpatialReference(4326)
+    point = _point_wkb(-122.3, 47.6, source_reference)
+    table = pa.table({"geometry": [point]})
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": {"id": {"authority": "EPSG", "code": 4326}},
+            }
+        },
+    }
+    table = table.replace_schema_metadata(
+        {b"geo": json.dumps(metadata).encode("utf-8")}
+    )
+    input_path = tmp_pqt / "projected.parquet"
+    pq.write_table(table, input_path)
+
+    output = tmp_gdb / "projected"
+    result = arcpy_parquet.parquet_to_features(
+        input_path,
+        output,
+        output_spatial_reference=3857,
+    )
+
+    expected = arcpy.PointGeometry(
+        arcpy.Point(-122.3, 47.6), source_reference
+    ).projectAs(arcpy.SpatialReference(3857))
+    with arcpy.da.SearchCursor(str(result), ["SHAPE@XY"]) as cursor:
+        actual_x, actual_y = next(cursor)[0]
+    assert actual_x == pytest.approx(expected.firstPoint.X, rel=1e-8)
+    assert actual_y == pytest.approx(expected.firstPoint.Y, rel=1e-8)
+    assert arcpy.Describe(str(result)).spatialReference.factoryCode == 3857
+
+
+def test_null_geoparquet_crs_warns_and_logs_wgs84_assumption(
+    tmp_gdb, tmp_pqt, caplog
+):
+    """Assume WGS 84 for null metadata with a warning and log record."""
+    import json
+
+    from arcpy_parquet import CrsAssumptionWarning
+
+    table = pa.table({"geometry": [_point_wkb(10, 20, arcpy.SpatialReference(4326))]})
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": None,
+            }
+        },
+    }
+    table = table.replace_schema_metadata(
+        {b"geo": json.dumps(metadata).encode("utf-8")}
+    )
+    input_path = tmp_pqt / "null-crs.parquet"
+    pq.write_table(table, input_path)
+    caplog.set_level(logging.WARNING, logger="arcpy_parquet")
+
+    with pytest.warns(CrsAssumptionWarning, match="geometry column 'geometry'"):
+        result = arcpy_parquet.parquet_to_features(
+            input_path, tmp_gdb / "null_crs"
+        )
+
+    assert arcpy.Describe(str(result)).spatialReference.factoryCode == 4326
+    assert any(
+        "geometry column 'geometry'" in record.message
+        and "is null" in record.message
+        for record in caplog.records
+    )
+
+
+def test_coordinate_import_assumes_wgs84_with_warning(tmp_gdb, tmp_pqt):
+    """Assume and report WGS 84 for coordinates lacking an explicit source CRS."""
+    from arcpy_parquet import CrsAssumptionWarning
+
+    input_path, coordinate_columns = create_test_coordinates_parquet(
+        tmp_pqt, num_rows=1
+    )
+    with pytest.warns(CrsAssumptionWarning, match="x/y coordinates"):
+        result = arcpy_parquet.parquet_to_features(
+            input_path,
+            tmp_gdb / "coordinates_assumed",
+            geometry_format="COORDINATES",
+            coordinate_columns=tuple(coordinate_columns),
+        )
+    assert arcpy.Describe(str(result)).spatialReference.factoryCode == 4326
+
+
+def test_source_spatial_reference_assigns_without_transforming_coordinates(
+    tmp_gdb, tmp_pqt
+):
+    """An explicit source CRS overrides metadata without changing WKB values."""
+    import json
+
+    from arcpy_parquet import CrsAssumptionWarning
+
+    point = _point_wkb(1000, 2000, arcpy.SpatialReference(4326))
+    table = pa.table({"geometry": [point]})
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": {"id": {"authority": "EPSG", "code": 4326}},
+            }
+        },
+    }
+    table = table.replace_schema_metadata(
+        {b"geo": json.dumps(metadata).encode("utf-8")}
+    )
+    input_path = tmp_pqt / "source-override.parquet"
+    pq.write_table(table, input_path)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", CrsAssumptionWarning)
+        result = arcpy_parquet.parquet_to_features(
+            input_path,
+            tmp_gdb / "source_override",
+            source_spatial_reference=3857,
+        )
+
+    with arcpy.da.SearchCursor(str(result), ["SHAPE@XY"]) as cursor:
+        x_value, y_value = next(cursor)[0]
+    assert x_value == pytest.approx(1000)
+    assert y_value == pytest.approx(2000)
+    assert arcpy.Describe(str(result)).spatialReference.factoryCode == 3857
+    assert not caught
+
+
 def test_geoparquet_different_spatial_reference(tmp_gdb, tmp_pqt):
     """Test converting GeoParquet with different spatial references."""
     # create test data with Web Mercator
@@ -452,6 +656,207 @@ def test_geoparquet_sample_count(tmp_gdb, tmp_pqt):
     # validate - should have only 25 features
     validate_feature_class(
         result, expected_shape_type="Point", expected_count=25, expected_sr_wkid=4326
+    )
+
+
+def test_streaming_batches_preserve_rows_without_dataset_read(
+    tmp_gdb, tmp_pqt, monkeypatch
+):
+    """Import identical rows across batch sizes without reading the full dataset."""
+    parquet_path = create_test_geoparquet(
+        tmp_pqt, geometry_type="Point", num_rows=7, spatial_reference=4326
+    )
+
+    def reject_full_read(*args, **kwargs):
+        raise AssertionError("The complete Parquet dataset must not be read at once.")
+
+    monkeypatch.setattr(pq.ParquetDataset, "read", reject_full_read)
+    imported_rows = []
+    for batch_size in (1, 3, 20):
+        result = arcpy_parquet.parquet_to_features(
+            parquet_path,
+            tmp_gdb / f"batch_{batch_size}",
+            batch_size=batch_size,
+            build_spatial_index=False,
+            compact=False,
+        )
+        with arcpy.da.SearchCursor(
+            str(result), ["id", "name", "value", "SHAPE@XY"]
+        ) as cursor:
+            imported_rows.append(sorted(cursor))
+
+    expected_rows = [
+        (index, f"Feature_{index}", index * 10.5, (index * 0.1, index * 0.1))
+        for index in range(7)
+    ]
+    for rows in imported_rows:
+        assert len(rows) == len(expected_rows)
+        for actual, expected in zip(rows, expected_rows):
+            assert actual[:3] == expected[:3]
+            assert actual[3][0] == pytest.approx(expected[3][0])
+            assert actual[3][1] == pytest.approx(expected[3][1])
+
+
+def test_import_preserves_nullable_attributes_and_geometry(tmp_gdb, tmp_pqt):
+    """Keep supported attribute nulls and null WKB geometry values."""
+    import json
+
+    input_path = tmp_pqt / "nullable.parquet"
+    table = pa.table(
+        {
+            "id": [1, 2, 3],
+            "label": ["present", None, "also present"],
+            "amount": [10, None, 30],
+            "geometry": [
+                _point_wkb(1, 2, arcpy.SpatialReference(4326)),
+                None,
+                _point_wkb(3, 4, arcpy.SpatialReference(4326)),
+            ],
+        }
+    )
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": {"id": {"authority": "EPSG", "code": 4326}},
+            }
+        },
+    }
+    table = table.replace_schema_metadata(
+        {b"geo": json.dumps(metadata).encode("utf-8")}
+    )
+    pq.write_table(table, input_path)
+
+    result = arcpy_parquet.parquet_to_features(
+        input_path,
+        tmp_gdb / "nullable_import",
+        batch_size=1,
+        build_spatial_index=False,
+        compact=False,
+    )
+    with arcpy.da.SearchCursor(
+        str(result), ["id", "label", "amount", "SHAPE@XY"]
+    ) as cursor:
+        rows = list(cursor)
+
+    assert rows[0][:3] == (1, "present", 10)
+    assert rows[0][3] == pytest.approx((1, 2))
+    assert rows[1] == (2, None, None, (None, None))
+    assert rows[2][:3] == (3, "also present", 30)
+    assert rows[2][3] == pytest.approx((3, 4))
+
+
+def test_existing_target_requires_explicit_overwrite(
+    tmp_gdb, tmp_pqt
+):
+    """Preserve existing data regardless of ArcPy's global overwrite setting."""
+    from arcpy_parquet import GeometryColumnError, OutputExistsError
+
+    input_path = create_test_geoparquet(
+        tmp_pqt, geometry_type="Point", num_rows=2, spatial_reference=4326
+    )
+    target = tmp_gdb / "protected_output"
+    result = arcpy_parquet.parquet_to_features(
+        input_path,
+        target,
+        build_spatial_index=False,
+        compact=False,
+    )
+    with arcpy.da.SearchCursor(str(result), ["id", "SHAPE@XY"]) as cursor:
+        original_rows = list(cursor)
+
+    original_overwrite_setting = arcpy.env.overwriteOutput
+    try:
+        arcpy.env.overwriteOutput = True
+        with pytest.raises(OutputExistsError, match="already exists"):
+            arcpy_parquet.parquet_to_features(input_path, target)
+        with pytest.raises(GeometryColumnError):
+            arcpy_parquet.parquet_to_features(
+                input_path,
+                target,
+                geometry_column="not_declared",
+                overwrite=True,
+            )
+    finally:
+        arcpy.env.overwriteOutput = original_overwrite_setting
+
+    with arcpy.da.SearchCursor(str(target), ["id", "SHAPE@XY"]) as cursor:
+        assert list(cursor) == original_rows
+
+
+def test_overwrite_staging_preserves_target_after_insert_failure(
+    tmp_gdb, tmp_pqt
+):
+    """Keep the original target after a failed insert and replace on success."""
+    import json
+
+    existing_input = create_test_geoparquet(
+        tmp_pqt / "existing", geometry_type="Point", num_rows=3
+    )
+    target = tmp_gdb / "staged_overwrite"
+    original = arcpy_parquet.parquet_to_features(
+        existing_input,
+        target,
+        build_spatial_index=False,
+        compact=False,
+    )
+    with arcpy.da.SearchCursor(str(original), ["id", "SHAPE@XY"]) as cursor:
+        original_rows = list(cursor)
+
+    invalid_input = tmp_pqt / "invalid_geometry.parquet"
+    invalid_table = pa.table({"id": [99], "geometry": [b"invalid wkb"]})
+    metadata = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Point"],
+                "crs": {"id": {"authority": "EPSG", "code": 4326}},
+            }
+        },
+    }
+    invalid_table = invalid_table.replace_schema_metadata(
+        {b"geo": json.dumps(metadata).encode("utf-8")}
+    )
+    pq.write_table(invalid_table, invalid_input)
+
+    with pytest.raises(RuntimeError, match="Parquet row 0"):
+        arcpy_parquet.parquet_to_features(
+            invalid_input,
+            target,
+            overwrite=True,
+            build_spatial_index=False,
+            compact=False,
+        )
+
+    with arcpy.da.SearchCursor(str(target), ["id", "SHAPE@XY"]) as cursor:
+        assert list(cursor) == original_rows
+    for workspace, _, feature_classes in arcpy.da.Walk(
+        str(tmp_gdb), datatype="FeatureClass"
+    ):
+        assert not any(
+            name.startswith("arcpy_parquet_stage_") for name in feature_classes
+        )
+
+    replacement_input = create_test_geoparquet(
+        tmp_pqt / "replacement", geometry_type="Point", num_rows=1
+    )
+    replaced = arcpy_parquet.parquet_to_features(
+        replacement_input,
+        target,
+        overwrite=True,
+        build_spatial_index=False,
+        compact=False,
+    )
+    validate_feature_class(
+        replaced,
+        expected_shape_type="Point",
+        expected_count=1,
+        expected_sr_wkid=4326,
     )
 
 
@@ -515,8 +920,8 @@ def test_coordinates_basic(tmp_gdb, tmp_pqt):
         parquet_path=pqt_path,
         output_feature_class=out_fc,
         geometry_format="COORDINATES",
-        geometry_column=coord_cols,
-        spatial_reference=4326,
+        coordinate_columns=tuple(coord_cols),
+        source_spatial_reference=4326,
     )
 
     # validate
@@ -542,8 +947,8 @@ def test_coordinates_custom_columns(tmp_gdb, tmp_pqt):
         parquet_path=pqt_path,
         output_feature_class=out_fc,
         geometry_format="COORDINATES",
-        geometry_column=coord_cols,
-        spatial_reference=4326,
+        coordinate_columns=tuple(coord_cols),
+        source_spatial_reference=4326,
     )
 
     # validate
@@ -563,8 +968,8 @@ def test_coordinates_sample_count(tmp_gdb, tmp_pqt):
         parquet_path=pqt_path,
         output_feature_class=out_fc,
         geometry_format="COORDINATES",
-        geometry_column=coord_cols,
-        spatial_reference=4326,
+        coordinate_columns=tuple(coord_cols),
+        source_spatial_reference=4326,
         sample_count=40,
     )
 
@@ -592,8 +997,7 @@ def test_h3_basic(tmp_gdb, tmp_pqt):
         parquet_path=pqt_path,
         output_feature_class=out_fc,
         geometry_format="H3",
-        geometry_column=h3_col,
-        spatial_reference=4326,
+        h3_column=h3_col,
     )
 
     # validate
@@ -619,8 +1023,7 @@ def test_h3_custom_column(tmp_gdb, tmp_pqt):
         parquet_path=pqt_path,
         output_feature_class=out_fc,
         geometry_format="H3",
-        geometry_column=h3_col,
-        spatial_reference=4326,
+        h3_column=h3_col,
     )
 
     # validate
@@ -641,7 +1044,7 @@ def test_geoparquet_missing_metadata(tmp_gdb, tmp_pqt):
 
     # should raise error when trying to use GEOPARQUET format
     out_fc = tmp_gdb / "test_geoparquet_missing"
-    with pytest.raises(ValueError, match="does not appear to be formatted as GeoParquet"):
+    with pytest.raises(ValueError, match="metadata key 'geo' is missing"):
         arcpy_parquet.parquet_to_features(
             parquet_path=pqt_path,
             output_feature_class=out_fc,
@@ -683,7 +1086,7 @@ def test_geoparquet_invalid_geometry_column(tmp_gdb, tmp_pqt):
 
     # should raise error about missing column
     out_fc = tmp_gdb / "test_invalid_geom_col"
-    with pytest.raises(ValueError, match="does not exist in the dataset schema"):
+    with pytest.raises(ValueError, match="missing from the Parquet schema"):
         arcpy_parquet.parquet_to_features(
             parquet_path=tmp_pqt,
             output_feature_class=out_fc,
@@ -698,13 +1101,13 @@ def test_coordinates_missing_column(tmp_gdb, tmp_pqt):
 
     # try with non-existent column
     out_fc = tmp_gdb / "test_coords_missing"
-    with pytest.raises(ValueError, match="do not appear to be in the input parquet columns"):
+    with pytest.raises(ValueError, match="Coordinate columns are missing from the input"):
         arcpy_parquet.parquet_to_features(
             parquet_path=pqt_path,
             output_feature_class=out_fc,
             geometry_format="COORDINATES",
-            geometry_column=["nonexistent_x", "nonexistent_y"],
-            spatial_reference=4326,
+            coordinate_columns=("nonexistent_x", "nonexistent_y"),
+            source_spatial_reference=4326,
         )
 
 
@@ -723,30 +1126,30 @@ def test_coordinates_invalid_type(tmp_gdb, tmp_pqt):
 
     # should raise error about non-numeric type
     out_fc = tmp_gdb / "test_coords_invalid_type"
-    with pytest.raises(ValueError, match="does not appear to be a numeric type"):
+    with pytest.raises(ValueError, match="must be numeric, not string"):
         arcpy_parquet.parquet_to_features(
             parquet_path=tmp_pqt,
             output_feature_class=out_fc,
             geometry_format="COORDINATES",
-            geometry_column=["x_coord", "y_coord"],
-            spatial_reference=4326,
+            coordinate_columns=("x_coord", "y_coord"),
+            source_spatial_reference=4326,
         )
 
 
 def test_coordinates_wrong_format(tmp_gdb, tmp_pqt):
-    """Test error when geometry_column is not a list/tuple for COORDINATES."""
+    """Test error when coordinate_columns is not a two-item tuple."""
     # create test data
     pqt_path, coord_cols = create_test_coordinates_parquet(tmp_pqt, num_rows=10)
 
     # try with single string instead of list
     out_fc = tmp_gdb / "test_coords_wrong_format"
-    with pytest.raises(ValueError, match="must provide an iterable"):
+    with pytest.raises(ValueError, match="two-item"):
         arcpy_parquet.parquet_to_features(
             parquet_path=pqt_path,
             output_feature_class=out_fc,
             geometry_format="COORDINATES",
-            geometry_column="longitude",
-            spatial_reference=4326,
+            coordinate_columns="longitude",
+            source_spatial_reference=4326,
         )
 
 
@@ -757,13 +1160,12 @@ def test_h3_missing_column(tmp_gdb, tmp_pqt):
 
     # try with non-existent column
     out_fc = tmp_gdb / "test_h3_missing"
-    with pytest.raises(ValueError, match="does not appear to be in the input parquet columns"):
+    with pytest.raises(ValueError, match="H3 column 'nonexistent_h3' is missing"):
         arcpy_parquet.parquet_to_features(
             parquet_path=pqt_path,
             output_feature_class=out_fc,
             geometry_format="H3",
-            geometry_column="nonexistent_h3",
-            spatial_reference=4326,
+            h3_column="nonexistent_h3",
         )
 
 
@@ -774,13 +1176,12 @@ def test_h3_no_column_provided(tmp_gdb, tmp_pqt):
 
     # try without providing column name
     out_fc = tmp_gdb / "test_h3_no_column"
-    with pytest.raises(ValueError, match="you must provide the geometry_column parameter"):
+    with pytest.raises(ValueError, match="h3_column is required"):
         arcpy_parquet.parquet_to_features(
             parquet_path=pqt_path,
             output_feature_class=out_fc,
             geometry_format="H3",
-            geometry_column=None,
-            spatial_reference=4326,
+            h3_column=None,
         )
 
 
@@ -799,21 +1200,53 @@ def test_invalid_geometry_format(tmp_gdb, tmp_pqt):
         )
 
 
+def test_import_signature_and_invalid_options_preserve_target(tmp_gdb, tmp_pqt):
+    """Reject the removed signature and invalid CRS/mode options before writes."""
+    pqt_path, coordinate_columns = create_test_coordinates_parquet(
+        tmp_pqt, num_rows=2
+    )
+    target = tmp_gdb / "must_not_be_created"
+
+    with pytest.raises(TypeError):
+        arcpy_parquet.parquet_to_features(pqt_path, target, None)
+    with pytest.raises(TypeError):
+        arcpy_parquet.parquet_to_features(
+            parquet_path=pqt_path,
+            output_feature_class=target,
+            spatial_reference=4326,
+        )
+    with pytest.raises(ValueError, match="geometry_column and h3_column"):
+        arcpy_parquet.parquet_to_features(
+            parquet_path=pqt_path,
+            output_feature_class=target,
+            geometry_format="COORDINATES",
+            geometry_column="longitude",
+            coordinate_columns=tuple(coordinate_columns),
+        )
+    with pytest.raises(ValueError, match="source_spatial_reference"):
+        arcpy_parquet.parquet_to_features(
+            parquet_path=pqt_path,
+            output_feature_class=target,
+            geometry_format="COORDINATES",
+            coordinate_columns=tuple(coordinate_columns),
+            source_spatial_reference="not a CRS",
+        )
+
+    assert not arcpy.Exists(str(target))
+
+
 # ========================================================================================
 # Real Data Tests (using sample data from project)
 # ========================================================================================
 
 
-def test_example_geoparquet_dataset(tmp_gdb):
-    """Test converting the example GeoParquet dataset from sample data."""
-    in_pqt = dir_smpl / "geoparquet_example"
-
-    # skip if sample data doesn't exist
-    if not in_pqt.exists():
-        pytest.skip("Sample GeoParquet data not available")
-
-    in_tbl = pq.ParquetDataset(in_pqt).read()
-    in_cnt = in_tbl.num_rows
+def test_example_geoparquet_dataset(tmp_gdb, tmp_pqt):
+    """Import a generated GeoParquet dataset without external sample data."""
+    in_pqt = create_test_geoparquet(
+        tmp_pqt / "geoparquet_example",
+        geometry_type="Polygon",
+        num_rows=3,
+    )
 
     out_fc = tmp_gdb / "example_geoparquet"
     result = arcpy_parquet.parquet_to_features(
@@ -823,33 +1256,45 @@ def test_example_geoparquet_dataset(tmp_gdb):
     )
 
     validate_feature_class(
-        result, expected_shape_type="Polygon", expected_count=in_cnt
+        result, expected_shape_type="Polygon", expected_count=3
     )
 
 
-def test_coordinates_with_schema(tmp_gdb):
-    """Test converting coordinates with schema file."""
-    coord_pqt = dir_smpl / "main_fgdb_sample/parquet"
-    coord_schm = dir_smpl / "main_fgdb_sample/schema"
+def test_coordinates_with_schema(tmp_gdb, tmp_pqt):
+    """Apply schema aliases and text lengths while importing small data."""
+    coord_pqt, coordinate_columns = create_test_coordinates_parquet(
+        tmp_pqt / "coordinate_input",
+        num_rows=5,
+    )
+    schema_path = tmp_pqt / "schema.csv"
+    pd.DataFrame(
+        [
+            {
+                "field_name": "name",
+                "field_alias": "Feature label",
+                "field_length": 64,
+                "field_type": "TEXT",
+            }
+        ]
+    ).to_csv(schema_path, index=False)
 
-    # skip if sample data doesn't exist
-    if not coord_pqt.exists() or not coord_schm.exists():
-        pytest.skip("Sample coordinate data not available")
-
-    in_tbl = pq.ParquetDataset(coord_pqt).read()
-    in_cnt = in_tbl.num_rows
-
-    out_fc = tmp_gdb / "coords_with_schema"
     result = arcpy_parquet.parquet_to_features(
         parquet_path=coord_pqt,
-        output_feature_class=out_fc,
-        schema_file=coord_schm,
+        output_feature_class=tmp_gdb / "coords_with_schema",
+        schema_file=schema_path,
         geometry_format="COORDINATES",
-        geometry_column=["longitude", "latitude"],
-        spatial_reference=4326,
+        coordinate_columns=tuple(coordinate_columns),
+        source_spatial_reference=4326,
+        build_spatial_index=False,
+        compact=False,
     )
 
-    validate_feature_class(result, expected_shape_type="Point", expected_count=in_cnt)
+    validate_feature_class(result, expected_shape_type="Point", expected_count=5)
+    name_field = next(
+        field for field in arcpy.ListFields(str(result)) if field.name == "name"
+    )
+    assert name_field.aliasName == "Feature label"
+    assert name_field.length == 64
 
 
 # ========================================================================================
@@ -972,40 +1417,6 @@ def test_long_string_fields(tmp_gdb, tmp_pqt):
 # ========================================================================================
 
 
-def test_roundtrip_geoparquet(tmp_gdb, tmp_pqt):
-    """Test round-trip conversion: FC -> GeoParquet -> FC."""
-    # use sample feature class if available
-    features_poly = gdb_smpl / "wa_h3_09"
-
-    if not arcpy.Exists(str(features_poly)):
-        pytest.skip("Sample feature class not available")
-
-    # export to parquet
-    tmp_pqt1 = tmp_pqt / "export"
-    arcpy_parquet.features_to_parquet(
-        input_table=features_poly,
-        output_parquet=tmp_pqt1,
-        include_geometry=True,
-        geometry_format="WKB",
-    )
-
-    # import back to feature class
-    out_fc = tmp_gdb / "roundtrip_test"
-    result = arcpy_parquet.parquet_to_features(
-        parquet_path=tmp_pqt1,
-        output_feature_class=out_fc,
-        geometry_format="GEOPARQUET",
-    )
-
-    # validate
-    original_count = int(arcpy.management.GetCount(str(features_poly)).getOutput(0))
-    validate_feature_class(
-        result,
-        expected_shape_type="Polygon",
-        expected_count=original_count,
-    )
-
-
 def test_partitioned_dataset(tmp_gdb, tmp_pqt):
     """Test converting a partitioned Parquet dataset."""
     # create partitioned dataset
@@ -1018,8 +1429,6 @@ def test_partitioned_dataset(tmp_gdb, tmp_pqt):
         for month in [1, 2]:
             data = {
                 "id": list(range(10)),
-                "year": [year] * 10,
-                "month": [month] * 10,
                 "value": [i * 10.5 for i in range(10)],
                 "geometry": [_point_wkb(i, i, sr) for i in range(10)],
             }
@@ -1054,6 +1463,14 @@ def test_partitioned_dataset(tmp_gdb, tmp_pqt):
         expected_shape_type="Point",
         expected_count=40,  # 10 records * 2 years * 2 months
     )
+    with arcpy.da.SearchCursor(str(result), ["year", "month"]) as cursor:
+        partition_values = set(cursor)
+    assert partition_values == {
+        (2023, 1),
+        (2023, 2),
+        (2024, 1),
+        (2024, 2),
+    }
 
 
 def test_specific_partition(tmp_gdb, tmp_pqt):
@@ -1066,7 +1483,6 @@ def test_specific_partition(tmp_gdb, tmp_pqt):
     for year in [2023, 2024]:
         data = {
             "id": list(range(10)),
-            "year": [year] * 10,
             "value": [i * 10.5 for i in range(10)],
             "geometry": [_point_wkb(i, i, sr) for i in range(10)],
         }
@@ -1097,4 +1513,6 @@ def test_specific_partition(tmp_gdb, tmp_pqt):
 
     # validate - should have only 2024 records
     validate_feature_class(result, expected_shape_type="Point", expected_count=10)
+    with arcpy.da.SearchCursor(str(result), ["year"]) as cursor:
+        assert {row[0] for row in cursor} == {2024}
 

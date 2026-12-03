@@ -1,2 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<metadata xml:lang="en"><Esri><CreaDate>20221215</CreaDate><CreaTime>16474400</CreaTime><ArcGISFormat>1.0</ArcGISFormat><SyncOnce>TRUE</SyncOnce></Esri></metadata>
+<metadata xml:lang="en">
+  <Esri>
+    <CreaDate>20221215</CreaDate>
+    <CreaTime>16474400</CreaTime>
+    <ArcGISFormat>1.0</ArcGISFormat>
+    <SyncOnce>TRUE</SyncOnce>
+  </Esri>
+  <tool name="GeoparquetToFeatureClass" displayname="Geoparquet to Feature Class" toolboxalias="arcpyParquetTools" xmlns="">
+    <summary>Import a GeoParquet or Parquet dataset directory into an ArcGIS feature class.</summary>
+    <usage>The primary declared geometry is selected by default. A declared secondary geometry can be selected explicitly. The source spatial reference assigns the meaning of the stored coordinates; the output spatial reference transforms them. Missing CRS information is assumed to be WGS 84 with a warning. The toolbox follows ArcGIS Pro's overwriteOutput setting; the target is otherwise preserved.</usage>
+  </tool>
+</metadata>

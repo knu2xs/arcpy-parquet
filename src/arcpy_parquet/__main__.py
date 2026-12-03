@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 __all__ = [
     "create_schema_file",
     "features_to_parquet",
@@ -6,28 +8,50 @@ __all__ = [
 
 import importlib.util
 import importlib
-import json
-from datetime import timedelta
 from pathlib import Path
-import time
-from typing import List, Optional, Tuple, Union, Literal
-import uuid
+from typing import Optional, Sequence, Union, Literal
 
-import arcpy
+try:
+    import arcpy
+except ModuleNotFoundError:
+    arcpy = None
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from tqdm import tqdm
 
 from .utils import get_logger, pyarrow_utils
-from .utils._pyarrow import (
-    get_geoparquet_header,
-    get_parquet_max_string_lengths,
+from .utils._pyarrow import get_parquet_max_string_lengths
+from ._errors import ArcPyUnavailableError, OutputExistsError
+from ._export import validate_export_options, write_export_batches
+from ._import import (
+    create_and_populate_feature_class,
+    prepare_import,
+    validate_import_options,
 )
-from .utils._h3 import h3_value_from_geometry
+from ._output import (
+    build_export_contract,
+    check_append_compatibility,
+    inspect_existing_dataset,
+    staged_directory,
+    staged_feature_class,
+)
 
 # set up logging
 logger = get_logger(level="DEBUG", logger_name="arcpy_parquet.main")
+
+
+def _require_arcpy() -> None:
+    """Ensure ArcPy-backed public operations have their GIS runtime.
+
+    Raises:
+        ArcPyUnavailableError: If ArcPy is unavailable.
+    """
+    if arcpy is None:
+        raise ArcPyUnavailableError(
+            "This operation requires ArcPy from a supported, licensed ArcGIS "
+            "environment. ArcPy is not installable as a regular pip "
+            "dependency."
+        )
 
 
 def create_schema_file(
@@ -37,9 +61,9 @@ def create_schema_file(
 ) -> Path:
     """Create a CSV schema file suitable for parquet_to_features imports.
 
-    This utility inspects either ArcGIS-native tabular data (feature class/table)
-    or a Parquet dataset and writes a schema CSV that can be supplied to
-    parquet_to_features through its schema_file parameter.
+    This utility inspects either ArcGIS-native tabular data (feature
+    class/table) or a Parquet dataset and writes a schema CSV that can be
+    supplied to parquet_to_features through its schema_file parameter.
 
     For ArcGIS-native data sources, field metadata is taken directly from
     arcpy.ListFields. For Parquet inputs, the function derives ArcPy-compatible
@@ -63,7 +87,8 @@ def create_schema_file(
 
     Args:
         input_dataset: Path to a source dataset. Supported inputs include an
-            ArcGIS table/feature class path or a Parquet dataset directory/file.
+            ArcGIS table/feature class path or a Parquet dataset
+            directory/file.
         output_schema_file: Destination CSV path to write. Parent directories
             are created automatically when missing.
         template_feature_class_path: Backward-compatible alias for
@@ -81,6 +106,8 @@ def create_schema_file(
         ValueError: If no writable fields are found when reading an ArcGIS
             dataset.
     """
+    _require_arcpy()
+
     if output_schema_file is None:
         raise ValueError("output_schema_file is required.")
 
@@ -96,7 +123,7 @@ def create_schema_file(
     schema_path = Path(output_schema_file)
     schema_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Build schema directly from ArcPy fields when the input is a geodatabase table/feature class.
+    # Build schema directly from ArcPy fields for geodatabase inputs.
     if arcpy.Exists(str(dataset_path)):
         try:
             field_rows = []
@@ -105,30 +132,37 @@ def create_schema_file(
                     continue
 
                 field_type = (
-                    "TEXT" if fld.type.lower() == "string" else fld.type.upper()
+                    "TEXT"
+                    if fld.type.lower() == "string"
+                    else fld.type.upper()
                 )
                 field_rows.append(
                     {
                         "field_name": fld.name,
                         "field_type": field_type,
-                        "field_length": fld.length if field_type == "TEXT" else None,
+                        "field_length": (
+                            fld.length if field_type == "TEXT" else None
+                        ),
                         "field_alias": fld.aliasName,
                     }
                 )
 
             if not field_rows:
                 raise ValueError(
-                    f"No writable fields found in input dataset: {dataset_path}"
+                    "No writable fields found in input dataset: "
+                    f"{dataset_path}"
                 )
 
-            pd.DataFrame(field_rows).to_csv(schema_path, encoding="utf-8", index=False)
+            pd.DataFrame(field_rows).to_csv(
+                schema_path, encoding="utf-8", index=False
+            )
             return schema_path
         except RuntimeError:
-            # ArcPy can report Exists=True for paths that are not ArcPy-readable tables.
+            # ArcPy may report an unreadable path as an existing dataset.
             # In that case, continue and treat the input as parquet.
             pass
 
-    # Otherwise treat input as parquet and infer a schema CSV suitable for parquet_to_features.
+    # Otherwise infer a schema CSV from the Parquet input.
     if not dataset_path.exists():
         raise ValueError(f"Cannot locate input_dataset at {dataset_path}.")
 
@@ -136,7 +170,8 @@ def create_schema_file(
         parquet_dataset = pq.ParquetDataset(dataset_path)
     except pa.ArrowTypeError as err:
         logger.warning(
-            "Encountered ArrowTypeError while loading ParquetDataset with Hive partitioning: %s. "
+            "Encountered ArrowTypeError while loading ParquetDataset with "
+            "Hive partitioning: %s. "
             "Falling back to partitioning=None.",
             err,
         )
@@ -166,355 +201,146 @@ def create_schema_file(
 def features_to_parquet(
     input_features: Union[Path, str],
     output_parquet: Union[Path, str],
-    partition_columns: Optional[Union[list[str], str]] = None,
-    include_geometry: Optional[bool] = True,
-    geometry_format: Optional[
-        Literal["GEOPARQUET", "H3", "XY", "GEOJSON", "JSON"]
+    *,
+    fields: Optional[Sequence[str]] = None,
+    where_clause: Optional[str] = None,
+    include_geometry: bool = True,
+    geometry_format: Literal[
+        "GEOPARQUET", "H3", "XY", "GEOJSON", "JSON"
     ] = "GEOPARQUET",
-    h3_resolution: Optional[int] = 9,
-    batch_size: Optional[int] = 300000,
+    centroid_column: Optional[str] = None,
+    h3_resolution: int = 9,
+    output_spatial_reference: Optional[
+        Union["arcpy.SpatialReference", int, str]
+    ] = None,
+    partition_columns: Optional[Union[Sequence[str], str]] = None,
+    part_name: Optional[str] = None,
+    batch_size: int = 300_000,
+    overwrite: bool = False,
 ) -> Path:
-    """Export ArcGIS features/tables into a partition-capable Parquet dataset.
+    """Export an ArcGIS feature class or table as a Parquet dataset.
 
-    The function reads source rows in batches with an ArcPy search cursor,
-    maps ArcGIS field types into Arrow types, and writes compressed Parquet
-    parts (optionally partitioned). Geometry output is configurable and can be
-    emitted as GeoParquet geometry, XY columns, GeoJSON, or H3 indices.
-
-    !!! note
-        WKB is not accepted as a top-level geometry_format option. Use
-        GEOPARQUET for standards-compliant GeoParquet output, which encodes
-        geometry as WKB internally and writes GeoParquet metadata.
-
-    !!! note
-        When geometry_format is H3, coordinate order is handled as
-        latitude/longitude for H3 operations even though ArcGIS geometry is
-        represented as X/Y.
-
-    !!! warning
-        Very small batch_size values can increase I/O overhead substantially.
-        Extremely large values can increase memory pressure.
-
-    ``` python
-    dataset_dir = features_to_parquet(
-        input_features=r"data/sample/sample.gdb/wa_h3_09",
-        output_parquet=r"data/interim/wa_h3_09_parquet",
-        geometry_format="GEOPARQUET",
-        partition_columns=["h3_06"],
-        batch_size=300000,
-    )
-    ```
+    Conversion options are keyword-only and grouped by purpose. A compatible
+    existing dataset is appended to by default; ``overwrite=True`` stages a
+    replacement and destructively removes the previous dataset after success.
 
     Args:
         input_features: Path to an ArcGIS feature class or table.
-        output_parquet: Directory where output Parquet data is written. The
-            directory is created when it does not already exist.
-        partition_columns: Optional partition column name(s). When provided,
-            output is written with pq.write_to_dataset using these columns.
-        include_geometry: If True, geometry output fields are included according
-            to geometry_format. If False, geometry is omitted entirely.
-        geometry_format: Geometry representation in the output. Supported
-            values are GEOPARQUET, H3, XY, and GEOJSON. JSON is normalized to
-            GEOJSON by the format normalizer.
-        h3_resolution: H3 resolution used when geometry_format is H3.
-        batch_size: Number of records buffered before writing each part file.
+        output_parquet: Directory for the output Parquet dataset.
+        fields: Ordered subset of ordinary attributes; defaults to all
+            ordinary attributes excluding geometry and object ID.
+        where_clause: Optional ArcPy SQL filter applied to source records.
+        include_geometry: Whether to include the selected geometry form.
+        geometry_format: GEOPARQUET, XY, GEOJSON/JSON, or optional H3 output.
+        centroid_column: Optional name for a secondary GeoParquet WKB centroid.
+        h3_resolution: H3 cell resolution from 0 to 15.
+        output_spatial_reference: Optional CRS to project output coordinates
+            to.
+        partition_columns: Optional attribute fields used for Hive
+            partitioning.
+        part_name: Optional sanitized identifier included in part filenames.
+        batch_size: Maximum number of source records buffered per batch.
+        overwrite: Whether to replace an existing dataset explicitly.
 
     Returns:
-        Path: Output Parquet dataset directory path.
+        Path: Output Parquet dataset directory.
 
     Raises:
-        ValueError: If input_features does not exist.
-        ValueError: If geometry_format is invalid.
-        ValueError: If partition_columns contains fields not present in the
-            source dataset.
-        EnvironmentError: If H3 export is requested but h3-py is unavailable or
-            incompatible with required 4.x APIs.
+        ArcPyUnavailableError: If ArcPy is unavailable.
+        FileNotFoundError: If the input feature class does not exist.
+        TypeError: If an option has an invalid type.
+        ValueError: If fields, options, or mode combinations are invalid.
+        ImportError: If H3 export is requested without the optional dependency.
+
+    !!! warning
+        ``overwrite=True`` replaces the existing dataset directory after a
+        successful staged export. Do not enable it if the directory contains
+        files that should be retained.
     """
-    output_parquet = Path(output_parquet)
-
-    geometry_format = pyarrow_utils.normalize_export_geometry_format(geometry_format)
-
-    # downgrade path so arcpy can use strings
-    fc_pth = str(input_features)
-
-    # ensure source exists
-    if not arcpy.Exists(fc_pth):
-        raise ValueError(f"The input path {input_features} does not appear to exist.")
-
-    # describe the data to access properties for validation
-    desc = arcpy.da.Describe(fc_pth)
-
-    h3_module = None
-    input_shape_type = (desc.get("shapeType") or "").upper()
-
-    if include_geometry and geometry_format == "H3":
-        if importlib.util.find_spec("h3") is None:
-            raise EnvironmentError(
-                "geometry_format='H3' requires the h3-py package, but it is not installed in "
-                "the current environment. Install h3-py to enable H3 export."
-            )
-        h3_module = importlib.import_module("h3")
-
-        if not hasattr(h3_module, "latlng_to_cell"):
-            raise EnvironmentError(
-                "geometry_format='H3' requires h3-py 4.x. The installed package does not "
-                "expose latlng_to_cell."
-            )
-
-    # make sure the full output path exists where the data will be saved
-    if not output_parquet.exists():
-        output_parquet.mkdir(parents=True)
-
-    # fields to be excluded
-    exclude_fld_typ = ["Raster"]
-    exclude_fld_lst = []
-
-    if desc["hasOID"]:
-        exclude_fld_lst.append(desc["OIDFieldName"])
-
-    for shp_fld_key in ["lengthFieldName", "areaFieldName"]:
-        shp_fld = desc.get(shp_fld_key)
-        if shp_fld is not None:
-            exclude_fld_lst.append(shp_fld)
-
-    # get a list of input fields to use with the search cursor
-    sc_col_lst = [
-        f.name
-        for f in desc["fields"]
-        if f.name not in exclude_fld_lst and f.type not in exclude_fld_typ
+    validation = validate_export_options(
+        input_features,
+        output_parquet,
+        fields=fields,
+        where_clause=where_clause,
+        include_geometry=include_geometry,
+        geometry_format=geometry_format,
+        centroid_column=centroid_column,
+        h3_resolution=h3_resolution,
+        output_spatial_reference=output_spatial_reference,
+        partition_columns=partition_columns,
+        batch_size=batch_size,
+        overwrite=overwrite,
+    )
+    output_path = validation.output_path
+    description = validation.description
+    fields_by_name = {field.name: field for field in description["fields"]}
+    attribute_fields = [
+        fields_by_name[field_name] for field_name in validation.fields
     ]
+    has_shape = description.get("shapeFieldName") is not None
+    source_spatial_reference = description.get("spatialReference")
+    output_reference = (
+        validation.output_spatial_reference or source_spatial_reference
+    )
+    shape_type = (description.get("shapeType") or "").upper()
+    export_contract = build_export_contract(
+        attribute_fields,
+        geometry_format=validation.geometry_format,
+        include_geometry=include_geometry,
+        has_shape=has_shape,
+        shape_type=shape_type,
+        centroid_column=centroid_column,
+        partition_columns=validation.partition_columns,
+        spatial_reference=output_reference,
+    )
+    if not overwrite:
+        existing_dataset = inspect_existing_dataset(output_path)
+        if existing_dataset is not None:
+            check_append_compatibility(existing_dataset, export_contract)
 
-    # if partitioning, ensure the columns are in the input data
-    if partition_columns is None:
-        partition_columns = []
-
-    if isinstance(partition_columns, str):
-        partition_columns = [partition_columns]
-
-    # get a list of any potentially missing partition columns
-    missing_prt_cols = [p for p in partition_columns if p not in sc_col_lst]
-
-    # if any are missing, raise an error
-    if len(missing_prt_cols) > 0:
-        raise ValueError(
-            f"The following partition columns do not appear to be in the input data: {', '.join(missing_prt_cols)}"
-        )
-
-    # iterate fields to create output schema, excluding geometry since handled explicitly later
-    pa_fld_typ_xcld = exclude_fld_typ + ["Geometry"]
-    pa_fld_lst = [
-        f
-        for f in desc["fields"]
-        if f.name not in exclude_fld_lst and f.type not in pa_fld_typ_xcld
-    ]
-    pa_typ_lst = [
-        (f.name, pyarrow_utils.export_dtype_dict.get(f.type, pa.string()))
-        for f in pa_fld_lst
-    ]
-    pq_schema = pa.schema(pa_typ_lst)
-
-    # if the input has geometry (is a feature class)
-    if desc.get("shapeFieldName") is not None and include_geometry:
-        # get the name of the geometry column
-        geom_nm = desc.get("shapeFieldName")
-
-        # since the geometry must be specially formatted, it needs to first be removed from the list
-        sc_col_lst.remove(geom_nm)
-
-        # if just outputting centroid (point coordinates)
-        if geometry_format == "XY":
-            # add X and Y columns to search cursor list and the output schema
-            for prt, out_col in [("X", "x_lon"), ("Y", "y_lat")]:
-                sc_col_lst.append(f"{geom_nm}@{prt}")
-                pq_schema = pq_schema.append(pa.field(out_col, pa.float64()))
-
-        # if working with any other output type, just use the specific output format
-        else:
-            if geometry_format == "GEOPARQUET":
-                geom_token = "WKB"
-                geom_column_name = "geometry"
-                geom_arrow_type = pa.binary()
-            elif geometry_format == "GEOJSON":
-                geom_token = "JSON"
-                geom_column_name = "geojson"
-                geom_arrow_type = pa.string()
-            else:  # H3
-                geom_token = "@"
-                geom_column_name = "h3_index"
-                geom_arrow_type = pa.string()
-
-            sc_col_lst.append(f"{geom_nm}@{geom_token}")
-            pq_schema = pq_schema.append(pa.field(geom_column_name, geom_arrow_type))
-
-            # get the spatial reference and geometry type from the input features
-            desc = arcpy.da.Describe(str(input_features))
-            in_sr = desc.get("spatialReference")
-            geom_typ = desc.get("shapeType")
-
-    # if the geometry is not desired in the output, remove it from the search cursor column list
-    if "shapeFieldName" in desc.keys() and not include_geometry:
-        sc_col_lst.remove(desc["shapeFieldName"])
-
-    # get values from the data to track progress
-    max_range = int(arcpy.management.GetCount(str(input_features))[0])
-    rep_range = max(1, max_range // 100)
-
-    # report progress
-    features_tense = "feature" if max_range == 1 else "features"
-    arcpy.AddMessage(f"Starting export of {max_range:,} {features_tense}.")
-    arcpy.SetProgressor("step", "Exporting...", 0, max_range, rep_range)
-
-    # turn off auto cancelling since handling in loop
+    arcpy.AddMessage("Starting export.")
     arcpy.env.autoCancelling = False
-
-    # create a template dictionary for data export
-    pa_dict = {col: [] for col in pq_schema.names}
-
-    # prepend geometry onto search cursor fields if outputting geometry
-    if (
-        include_geometry
-        and geometry_format == "GEOPARQUET"
-        and desc.get("shapeFieldName") is not None
-    ):
-        sc_col_lst = [f"{desc.get('shapeFieldName')}@"] + sc_col_lst
-
-    # create a search cursor to work through the data
-    with arcpy.da.SearchCursor(str(input_features), sc_col_lst) as search_cur:
-        # variable for batch numbering
-        prt_num = 0
-
-        # initialize variables for extent tracking
-        x_min, y_min, x_max, y_max = None, None, None, None
-
-        # begin to iterate through the features
-        for idx, row in enumerate(search_cur):
-            # pull the geometry object out of the row, and get the extent if including geometry
-            if include_geometry and geometry_format == "GEOPARQUET":
-                geom = row[0]
-                if geom is not None and isinstance(geom, arcpy.Geometry):
-                    ext = geom.extent
-                    if x_min is None or ext.XMin < x_min:
-                        x_min = ext.XMin
-                    if y_min is None or ext.YMin < y_min:
-                        y_min = ext.YMin
-                    if x_max is None or ext.XMax > x_max:
-                        x_max = ext.XMax
-                    if y_max is None or ext.YMax > y_max:
-                        y_max = ext.YMax
-                else:
-                    logger.warning(f"Feature at index {idx} has no geometry.")
-
-                # remove the geometry from the row so the rest of the columns line up with the schema
-                row = row[1:]
-
-            # add each row column partition_column_list to the respective key in the dictionary
-            for col, val in zip(pq_schema.names, row):
-                if include_geometry and geometry_format == "H3" and col == "h3_index":
-                    val = h3_value_from_geometry(
-                        geom=val,
-                        input_shape_type=input_shape_type,
-                        h3_module=h3_module,
-                        h3_resolution=h3_resolution,
-                    )
-                pa_dict[col].append(val)
-
-            # if at a percent interval
-            if idx % rep_range == 0:
-                # report progress
-                arcpy.SetProgressorPosition(idx)
-
-                # check if cancelled, and if so, break out
-                if arcpy.env.isCancelled:
-                    break
-
-            # if at a batch size (part) interval or end of dataset
-            if (idx + 1) % batch_size == 0 or (idx + 1) == max_range:
-                # if writing geoparquet, add the metadata to the schema
-                if include_geometry and geometry_format == "GEOPARQUET":
-                    # get the geoparquet header
-                    geoparquet_col = "geometry"
-                    gpqt_dict = get_geoparquet_header(
-                        geometry_type=geom_typ,
-                        encoding="WKB",
-                        spatial_reference=in_sr,
-                        bounding_box=(
-                            [x_min, y_min, x_max, y_max]
-                            if None not in (x_min, y_min, x_max, y_max)
-                            else None
-                        ),
-                        column_name=geoparquet_col,
-                    )
-
-                    # add the spatial reference to the metadata
-                    pqt_meta = {
-                        b"geo": str.encode(json.dumps(gpqt_dict), encoding="utf-8")
-                    }
-
-                    # add the metadata to the schema
-                    pq_schema = pq_schema.with_metadata(pqt_meta)
-
-                # create a PyArrow table object instance from the accumulated dictionary
-                pa_tbl = pa.Table.from_pydict(pa_dict, pq_schema)
-
-                # write out the part, optionally partitioned
-                if len(partition_columns) > 0:
-                    pq.write_to_dataset(
-                        table=pa_tbl,
-                        root_path=output_parquet,
-                        partition_cols=partition_columns,
-                        compression="snappy",
-                    )
-
-                else:
-                    # create a name and path string for the part file
-                    part_nm = f"part-{uuid.uuid4().hex}-{prt_num:05d}.snappy.parquet"
-                    part_pth = output_parquet / part_nm
-
-                    pq.write_table(
-                        table=pa_tbl,
-                        where=str(part_pth),
-                        flavor="spark_session",
-                        compression="snappy",
-                    )
-
-                # increment the naming index
-                prt_num += 1
-
-                # reset the loading dictionary
-                pa_dict = {col: [] for col in pq_schema.names}
-
-                # Note: Do NOT reset extent variables - we want the bbox to reflect the entire dataset
-
-    # reset the progress indicator
-    arcpy.ResetProgressor()
-
-    return output_parquet
+    with staged_directory(output_path, overwrite=overwrite) as working_output:
+        write_export_batches(
+            validation,
+            working_output,
+            include_geometry=include_geometry,
+            centroid_column=centroid_column,
+            h3_resolution=h3_resolution,
+            part_name=part_name,
+        )
+    return output_path
 
 
-def h3_index_to_geometry(h3_index: str, geometry_type: Optional[str] = "polygon"):
+def h3_index_to_geometry(
+    h3_index: str, geometry_type: Optional[str] = "polygon"
+) -> arcpy.Geometry:
     """
     Create an ``arcpy.Geometry`` object from a hexadecimal H3 index.
 
     Args:
         h3_index: Single hexadecimal H3 index.
-        geometry_type: Type of ``arcpy.Geometry`` desired, either ``polygon`` for ``arcpy.Polygon`` or ``point``
-            for ``arcpy.Point`` delineating the centroid.
+        geometry_type: Type of ``arcpy.Geometry`` desired. Use ``polygon``
+            for ``arcpy.Polygon`` or ``point`` for the centroid.
 
     Returns:
-        ``arcpy.Geometry``, either ``arcpy.Polygon`` delineating the area or ``arcpy.Point`` of the centroid, depending
-        on desired output defined in the input parameters.
+        ``arcpy.Geometry``: Either a polygon delineating the area or a point
+        at the centroid, depending on ``geometry_type``.
     """
-    # late import to accommodate potential for not having h3 installed in environment
+    _require_arcpy()
+
+    # Import late because H3 is an optional dependency.
     if importlib.util.find_spec("h3") is None:
         raise EnvironmentError(
-            "The h3-py package does not appear to be available in the current Python environment. "
-            "Creating H3 geometries from H3 indices requires the h3-py package to be installed in "
-            "the current environment."
+            "The h3-py package is not available in the current Python "
+            "environment. Creating H3 geometries requires h3-py to be "
+            "installed in the current environment."
         )
     h3 = importlib.import_module("h3")
     if not (hasattr(h3, "cell_to_latlng") and hasattr(h3, "cell_to_boundary")):
         raise EnvironmentError(
-            "h3_index_to_geometry requires h3-py 4.x APIs (cell_to_latlng and cell_to_boundary)."
+            "h3_index_to_geometry requires h3-py 4.x APIs "
+            "(cell_to_latlng and cell_to_boundary)."
         )
 
     # all coordinates are in WGS84
@@ -533,13 +359,13 @@ def h3_index_to_geometry(h3_index: str, geometry_type: Optional[str] = "polygon"
             geom = arcpy.PointGeometry(arcpy.Point(x, y), spatial_reference=sr)
 
         elif geometry_type == "poly" or geometry_type == "polygon":
-            # get the tuple of tuples with the bounding coordinates for the h3 index polygon boundary
+            # Get the coordinate pairs for the H3 cell boundary.
             h3_boundary = h3.cell_to_boundary(h3_index)
 
             # switch the coordinate order for esri geometry
             h3_boundary = reversed(h3_boundary)
 
-            # since the coordinates are y, x pairs, reverse to x, y to create Points and load into an Array
+            # Reverse y/x pairs to ArcPy's x/y point order.
             pt_arr = arcpy.Array([arcpy.Point(x, y) for y, x in h3_boundary])
 
             # add the first point to the end to close the polygon
@@ -550,28 +376,45 @@ def h3_index_to_geometry(h3_index: str, geometry_type: Optional[str] = "polygon"
 
         else:
             raise ValueError(
-                f'geometry_type must be one of ["point", "polygon"]. You provided "{geometry_type}"'
+                f'geometry_type must be "point" or "polygon"; received '
+                f'"{geometry_type}".'
             )
 
-    except:
-        raise logger.warning(f'Cannot create geometry for H3 index "{h3_index}"')
+    except (ValueError, RuntimeError) as error:
+        logger.warning(
+            'Cannot create geometry for H3 index "%s": %s',
+            h3_index,
+            error,
+        )
+        raise ValueError(
+            f'Cannot create geometry for H3 index "{h3_index}": {error}'
+        ) from error
 
     return geom
 
 
 def parquet_to_features(
-    parquet_path: Path,
-    output_feature_class: Path,
-    schema_file: Optional[Path] = None,
-    geometry_format: Optional[
-        Literal["GEOPARQUET", "COORDINATES", "H3"]
-    ] = "GEOPARQUET",
+    parquet_path: Union[Path, str],
+    output_feature_class: Union[Path, str],
+    *,
     parquet_partitions: Optional[str] = None,
-    geometry_column: Optional[Union[List[str], str]] = None,
-    spatial_reference: Optional[Union[arcpy.SpatialReference, str, int]] = 4326,
+    schema_file: Optional[Union[Path, str]] = None,
     sample_count: Optional[int] = None,
-    build_spatial_index: Optional[bool] = True,
-    compact: Optional[bool] = True,
+    geometry_format: Literal["GEOPARQUET", "COORDINATES", "H3"] = "GEOPARQUET",
+    geometry_column: Optional[str] = None,
+    coordinate_columns: Optional[tuple[str, str]] = None,
+    h3_column: Optional[str] = None,
+    source_spatial_reference: Optional[
+        Union["arcpy.SpatialReference", str, int]
+    ] = None,
+    output_spatial_reference: Optional[
+        Union["arcpy.SpatialReference", str, int]
+    ] = None,
+    transformation: Optional[str] = None,
+    batch_size: int = 300_000,
+    overwrite: bool = False,
+    build_spatial_index: bool = True,
+    compact: bool = True,
 ) -> Path:
     """Convert Parquet or GeoParquet datasets into an ArcGIS feature class.
 
@@ -589,12 +432,12 @@ def parquet_to_features(
         Complex Arrow types (arrays/structs) are stringified for import.
 
     !!! note
-        For GeoParquet with multiple geometry columns, only the metadata-defined
-        primary column is used for geometry creation.
+        GEOPARQUET mode uses the primary geometry column by default. Select a
+        declared secondary geometry with ``geometry_column``.
 
     !!! warning
-        If a schema_file is supplied with mismatched field names or insufficient
-        text lengths, field creation may still succeed but can truncate values
+        If a schema_file has mismatched field names or insufficient text
+        lengths, field creation may still succeed but can truncate values
         depending on geodatabase rules.
 
     ``` python
@@ -617,12 +460,16 @@ def parquet_to_features(
             COORDINATES, or H3.
         parquet_partitions: Optional hive-style partition selector, for example
             year=2023/month=01.
-        geometry_column: Geometry source column definition. Ignored for
-            GEOPARQUET. Required for COORDINATES (x/y pair) and H3 (single
-            column name).
-        spatial_reference: Target spatial reference. For GEOPARQUET, metadata
-            SR is preferred when present.
+        geometry_column: Optional declared GeoParquet geometry selection.
+        coordinate_columns: Required ``(x, y)`` pair in COORDINATES mode.
+        h3_column: Required H3 index field in H3 mode.
+        source_spatial_reference: CRS assigned to source coordinates. It
+            overrides GeoParquet metadata but does not transform coordinates.
+        output_spatial_reference: Optional CRS to transform coordinates into.
+        transformation: Optional named ArcGIS geographic transformation.
         sample_count: Optional row limit for partial imports.
+        batch_size: Maximum number of Parquet rows processed per batch.
+        overwrite: Whether to replace an existing target explicitly.
         build_spatial_index: If True, build a spatial index on the output
             feature class after load.
         compact: If True, compact the destination geodatabase after load.
@@ -638,583 +485,72 @@ def parquet_to_features(
         ValueError: If GeoParquet metadata is required but missing/inconsistent
             when geometry_format is GEOPARQUET.
     """
-    # if used as a tool in pro, let user know what is going on...kind of
+    _require_arcpy()
+    validation = validate_import_options(
+        parquet_path,
+        output_feature_class,
+        parquet_partitions=parquet_partitions,
+        schema_file=schema_file,
+        sample_count=sample_count,
+        geometry_format=geometry_format,
+        geometry_column=geometry_column,
+        coordinate_columns=coordinate_columns,
+        h3_column=h3_column,
+        source_spatial_reference=source_spatial_reference,
+        output_spatial_reference=output_spatial_reference,
+        transformation=transformation,
+        batch_size=batch_size,
+        overwrite=overwrite,
+        build_spatial_index=build_spatial_index,
+        compact=compact,
+    )
+    output_feature_class = validation.output_path
+
+    if arcpy.Exists(str(output_feature_class)) and not validation.overwrite:
+        raise OutputExistsError(
+            f"Output feature class already exists: {output_feature_class}. "
+            "Pass overwrite=True to replace it."
+        )
+
     arcpy.SetProgressorLabel("Warming up the Flux Capacitor...")
-
-    # ensure geometry format is uppercase for comparisons
-    geometry_format = geometry_format.upper()
-
-    # ensure goemtry format is valid
-    if geometry_format not in ("GEOPARQUET", "COORDINATES", "H3"):
-        raise ValueError(
-            f'geometry_format must be one of ["GEOPARQUET", "COORDINATES", "H3"]. You provided "{geometry_format}".'
-        )
-
-    # ensure coordinates are provided if using COORDINATES geometry type
-    if geometry_format == "COORDINATES" and not isinstance(
-        geometry_column, (tuple, list)
-    ):
-        raise ValueError(
-            "If using COORDINATES as the geometry type, you must provide an iterable (list or tuple) "
-            "of the x and y column names for the coordinates."
-        )
-
-    # make sure paths...are paths
-    parquet_path = (
-        parquet_path if isinstance(parquet_path, Path) else Path(parquet_path)
-    )
-    output_feature_class = (
-        output_feature_class
-        if isinstance(output_feature_class, Path)
-        else Path(output_feature_class)
+    import_plan = prepare_import(
+        validation,
+        arcpy=arcpy,
+        logger=logger,
+        h3_geometry_factory=h3_index_to_geometry,
     )
 
-    def _open_parquet_dataset(
-        dataset_path: Path, filters: Optional[list[tuple]] = None
-    ) -> pq.ParquetDataset:
-        """Open ParquetDataset with Hive partitioning first, then safe fallback."""
-        try:
-            return pq.ParquetDataset(dataset_path, filters=filters)
-        except pa.ArrowTypeError as err:
-            logger.warning(
-                "Encountered ArrowTypeError while loading ParquetDataset with Hive partitioning: %s. "
-                "Falling back to partitioning=None.",
-                err,
-            )
-            return pq.ParquetDataset(dataset_path, filters=filters, partitioning=None)
-
-    # create a PyArrow Dataset to read from
-    dataset = _open_parquet_dataset(parquet_path)
-    # dataset = ds.dataset(parquet_path, format="parquet")
-
-    # get the list of available partitions in the parquet data
-    available_partitions = pyarrow_utils.get_partition_dicts(dataset)
-
-    # if parquet partitions were provided, but not available in the data, raise an error
-    if parquet_partitions is not None and len(available_partitions) == 0:
-        raise ValueError(
-            "The provided parquet_partitions do not appear to be available in the input data. "
-            "The input data does not appear to be partitioned."
+    with staged_feature_class(
+        output_feature_class,
+        arcpy=arcpy,
+        overwrite=validation.overwrite,
+    ) as staged_output:
+        added_count = create_and_populate_feature_class(
+            staged_output,
+            import_plan.geometry_properties,
+            import_plan.output_spatial_reference,
+            import_plan.target_schema,
+            import_plan.scanner,
+            import_plan.geometry_builder,
+            geometry_cursor=import_plan.geometry_cursor,
+            sample_count=validation.sample_count,
+            arcpy=arcpy,
+            logger=logger,
         )
-
-    # if parquet partitions were provided, ensure they are valid
-    elif parquet_partitions is not None:
-        # split partition string into a list (using Path enables both forward and back slashes)
-        partition_parts = (prt.split("=") for prt in Path(parquet_partitions).parts)
-
-        # create a dictionary of the partition parts
-        partition_dict = {k: pyarrow_utils.format_value(v) for k, v in partition_parts}
-
-        if partition_dict not in available_partitions:
-            raise ValueError(
-                f"The provided parquet_partitions do not appear to be available in the input data. "
-                f"Available partitions include: "
-                f"{', '.join(pyarrow_utils.partition_path_from_dict(p) for p in available_partitions)}"
-            )
-
-        # create a filter expression from the provided partition dictionary
-        fltr = pyarrow_utils.get_partition_expression(partition_dict)
-
-        # prefer opening the specific partition path directly to avoid partition inference issues
-        partition_path = parquet_path / Path(parquet_partitions)
-        if partition_path.exists():
-            dataset = _open_parquet_dataset(partition_path)
-        else:
-            # fallback to dataset filtering if partition subpath is not directly addressable
-            dataset = _open_parquet_dataset(parquet_path, filters=fltr)
-
-    # get a dictionary for handling the schema properties
-    schema_dict = pyarrow_utils.get_schema_dict(dataset.schema)
-
-    # check the schema for any columns with complex data types
-    complex_cols = pyarrow_utils.get_complex_columns(dataset)
-
-    # introspect geometry columns from the geoparquet metadata
-    primary_geom_col, all_geom_cols = (
-        pyarrow_utils.introspect_geoparquet_geometry_columns(dataset.schema)
-    )
-
-    # if any complex columns, create a table with just those columns to interrogate
-    if len(complex_cols) > 0:
-        # initialize dictionary to store max lengths
-        complex_max_lengths = {col: 0 for col in complex_cols}
-
-        # initialize the reader
-        reader = dataset.read(columns=complex_cols)
-
-        # iterate over string columns
-        for col in complex_cols:
-            column = reader.column(col)
-
-            # iterate chunks in the column
-            for chunk in column.chunks:
-                max_len = max(
-                    (
-                        len(str(val))
-                        for val in pa.array(
-                            [str(x.as_py()) for x in chunk], type=pa.string()
-                        )
-                        if val is not None
-                    ),
-                    default=0,
-                )
-                complex_max_lengths[col] = max(complex_max_lengths[col], max_len)
-
-        # update the schema dictionary with the max lengths and data type (string) for complex columns
-        for complex_col in complex_cols:
-            old_val = schema_dict.get(complex_col)
-            new_val = {
-                "arcpy_name": old_val.get("arcpy_name"),
-                "arcpy_type": "string",
-                "type": "string",
-                "length": complex_max_lengths.get(complex_col),
-            }
-            schema_dict[complex_col] = new_val
-
-    # extract the spatial reference from the parquet metadata if using geoparquet
-    if geometry_format == "GEOPARQUET":
-        # validate that this is actually geoparquet data
-        if primary_geom_col is None:
-            raise ValueError(
-                "The dataset does not appear to be formatted as GeoParquet. No geometry metadata was found. "
-                "If you want to import from coordinate columns or H3, please specify the geometry_format parameter."
-            )
-
-        # validate that the primary geometry column exists in the schema
-        if primary_geom_col not in dataset.schema.names:
-            raise ValueError(
-                f"The primary geometry column '{primary_geom_col}' from the GeoParquet metadata does not "
-                f"exist in the dataset schema. Available columns: {', '.join(dataset.schema.names)}"
-            )
-
-        # log if there are multiple geometry columns
-        if len(all_geom_cols) > 1:
-            logger.info(
-                f"Multiple geometry columns detected in GeoParquet metadata: {', '.join(all_geom_cols)}. "
-                f"Using primary column '{primary_geom_col}'. Other geometry columns will be ignored."
-            )
-
-        # get the geometry information from the parquet metadata if available
-        geo_dict = pyarrow_utils.get_geoparquet_metadata(dataset.schema)
-
-        # get the geometry type for the output feature class and the cursor geometry token
-        geom_typ = pyarrow_utils.get_geometry_type(geo_dict)
-
-        # get the primary geometry column name
-        geometry_column = primary_geom_col
-        pa_cursor_geom = [geometry_column]
-
-        # set the cursor geometry token
-        arcpy_cursor_geom = "SHAPE@WKB"
-
-        # get the spatial reference from the metadata if available
-        spatial_reference = pyarrow_utils.get_spatial_reference(geo_dict)
-
-        # remove any geometry columns from the schema dictionary so they don't get added as fields
-        for geom_col in all_geom_cols:
-            if geom_col in schema_dict:
-                schema_dict.pop(geom_col)
-
-    # set the geometry type and cursor geometry token for H3
-    elif geometry_format == "H3":
-        geom_typ = "POLYGON"
-        pa_cursor_geom = [geometry_column]
-        arcpy_cursor_geom = "SHAPE@WKB"
-
-        # validate the H3 column is provided
-        if geometry_column is None:
-            raise ValueError(
-                "When using H3 as the geometry format, you must provide the geometry_column parameter "
-                "with the name of the H3 index column."
-            )
-
-        # ensure the geometry column is in the input data
-        if geometry_column not in dataset.schema.names:
-            raise ValueError(
-                f"The H3 geometry_column '{geometry_column}' does not appear to be in the input parquet columns. "
-                f"Available columns: {', '.join(dataset.schema.names)}"
-            )
-
-        # warn if this appears to be geoparquet data but user is using H3
-        if primary_geom_col is not None:
-            logger.warning(
-                f"The dataset appears to be GeoParquet with geometry column '{primary_geom_col}', "
-                f"but you are using H3 format with column '{geometry_column}'. Make sure this is intentional."
-            )
-
-    # if working with coordinates, set the geometry type to points, set the cursor geometry token and validate
-    elif geometry_format == "COORDINATES":
-        geom_typ = "POINT"
-        pa_cursor_geom = list(geometry_column)
-        arcpy_cursor_geom = "SHAPE@XY"
-
-        if not isinstance(geometry_column, (tuple, list)) or len(geometry_column) != 2:
-            raise ValueError(
-                "If using COORDINATES as the geometry type, you must provide an iterable (list or tuple) "
-                "of the x and y column names for the coordinates."
-            )
-
-        # ensure coordinate columns are in input data
-        if (
-            geometry_column[0] not in dataset.schema.names
-            or geometry_column[1] not in dataset.schema.names
-        ):
-            raise ValueError(
-                f"The geometry_column names provided for the coordinate columns do not appear to be in "
-                f"the input parquet columns. Available columns: {', '.join(dataset.schema.names)}"
-            )
-
-        # ensure the coordinate columns are numeric types
-        for coord_col in geometry_column:
-            col_type = str(next(c.type for c in dataset.schema if c.name == coord_col))
-            if col_type not in (
-                "int8",
-                "int16",
-                "int32",
-                "int64",
-                "float",
-                "double",
-                "decimal",
-            ):
-                raise ValueError(
-                    f"The geometry_column '{coord_col}' does not appear to be a numeric type. "
-                    "Coordinate columns must be one of the following types: "
-                    "int8, int16, int32, int64, float, double, or decimal."
-                )
-
-        # warn if this appears to be geoparquet data but user is using coordinates
-        if primary_geom_col is not None:
-            logger.warning(
-                f"The dataset appears to be GeoParquet with geometry column '{primary_geom_col}', "
-                f"but you are using COORDINATES format with columns {geometry_column}. Make sure this is intentional."
-            )
-
-    # if spatial reference is a WKID create a spatial reference object
-    if isinstance(spatial_reference, str) and spatial_reference.isnumeric():
-        spatial_reference = int(spatial_reference)
-
-    if isinstance(spatial_reference, int):
-        spatial_reference = arcpy.SpatialReference(spatial_reference)
-
-    # hydrate the property dictionary to use when adding fields
-    prop_dict_lst = []
-
-    # if a schema file is not provided read from the input data, introspect string lengths
-    if schema_file is None:
-        # get the maximum string lengths from the parquet data for use in field creation
-        max_len_dict = get_parquet_max_string_lengths(dataset)
-
-        # iterate the schema dictionary to create field property dictionaries for building the feature class
-        for nm, prop in schema_dict.items():
-            # get the field type from the mapping dictionary, defaulting to text if not found
-            fld_typ = pyarrow_utils.import_dtype_dict.get(prop["type"], "TEXT")
-
-            # create the property dictionary for adding a field
-            prop_dict = dict(
-                field_name=prop.get("arcpy_name"),
-                field_type=fld_typ,
-                field_alias=nm,
-                field_is_nullable="NULLABLE",
-            )
-
-            # if the field type is text, add length to the property dictionary
-            if fld_typ == "TEXT":
-                # get the introspected length if available, defaulting to 512 if not found
-                fld_len = max_len_dict.get(nm, 512)
-
-                # create the property dictionary for adding a text field
-                prop_dict["field_length"] = int(fld_len)
-
-            # append the property dictionary to the list
-            prop_dict_lst.append(prop_dict)
-
-    # if a schema file is provided, use it to build the field properties
-    else:
-        # if a directory for the schema is provided, get the enclosed csv file
-        if schema_file.is_dir() and schema_file.stem == "schema":
-            # try to get the csv file
-            csv_lst = list(schema_file.glob("*.csv"))
-            if len(csv_lst) > 0:
-                schema_file = csv_lst[0]
-
-        # read the csv into a Pandas DataFrame
-        schema_df = pd.read_csv(
-            schema_file,
-            usecols=["field_name", "field_alias", "field_length", "field_type"],
-        )
-
-        # swap out the string types for text so add field works
-        schema_df.loc[
-            (schema_df["field_type"].str.lower() == "string")
-            | (schema_df["field_type"].str.lower() == "str"),
-            "field_type",
-        ] = "TEXT"
-
-        # get a list of string fields without a length defined
-        schema_string_cols = [
-            col.name
-            for col in dataset.schema
-            if str(col.type) in ("string", "utf8", "long_string", "long_utf8")
-        ]
-        missing_len_fld_lst = [
-            col
-            for col in schema_string_cols
-            if col not in list(schema_df["field_name"])
-        ]
-
-        if len(missing_len_fld_lst) > 0:
-            logger.warning(
-                f"The following string fields do not have a length defined in the schema file and will default to "
-                f"512 characters: {', '.join(missing_len_fld_lst)}"
-            )
-
-        # create a dictionary of properties read from the csv file
-        csv_dict = {
-            r.field_name: {"length": r.field_length, "alias": r.field_alias}
-            for r in schema_df.itertuples()
-        }
-
-        # iterate the schema dictionary to create field property dictionaries for building the feature class
-        for nm, prop in schema_dict.items():
-            # get the field type from the mapping dictionary, defaulting to text if not found
-            fld_typ = pyarrow_utils.import_dtype_dict.get(prop["type"], "TEXT")
-
-            # create the property dictionary for adding a field
-            prop_dict = dict(
-                field_name=prop.get("arcpy_name"),
-                field_type=fld_typ,
-                field_alias=csv_dict.get(nm, {}).get("alias", nm),
-                field_is_nullable="NULLABLE",
-            )
-
-            # if the field type is text, add length to the property dictionary
-            if fld_typ == "TEXT":
-                # get the length from the csv if available, defaulting to 512 if not found
-                fld_len = csv_dict.get(nm, {}).get("length", 512)
-
-                # create the property dictionary for adding a text field
-                prop_dict["field_length"] = int(fld_len)
-
-            # append the property dictionary to the list
-            prop_dict_lst.append(prop_dict)
-
-    # ensure the geometry format is valid
-    geom_typ = geom_typ.upper()
-    if geom_typ not in pyarrow_utils.geom_dict.keys():
-        raise ValueError(
-            f'geometry_format must be one of {", ".join(pyarrow_utils.geom_dict.keys())}.'
-        )
-
-    # get the geometry properties for creating the feature class
-    geom_properties = pyarrow_utils.geom_dict.get(geom_typ)
-
-    # create the new feature class
-    arcpy.management.CreateFeatureclass(
-        out_path=str(output_feature_class.parent),
-        out_name=output_feature_class.name,
-        spatial_reference=spatial_reference,
-        **geom_properties,
-    )
-
-    logger.info(f"Created feature class at {str(output_feature_class)}")
-
-    # add the fields to the feature class
-    for prop_dict in prop_dict_lst:
-        arcpy.management.AddField(in_table=str(output_feature_class), **prop_dict)
-
-        # for logging progress
-        log_dict = dict()
-        log_dict["in_table"] = str(output_feature_class)
-        log_dict = {**log_dict, **prop_dict}
-
-        # log progress
-        logger.debug(f"Field added to Feature Class {log_dict}")
-
-    # interrogate the ACTUAL column names - depending on database, names can get truncated, but alias will be correct
-    fc_fld_dict = {
-        c.aliasName: c.name
-        for c in arcpy.ListFields(str(output_feature_class))
-        if c.aliasName in schema_dict.keys()
-    }
-
-    # create the list of feature class columns for the insert cursor and for row lookup from parquet from pydict object
-    pa_col_lst = list(fc_fld_dict.keys()) + pa_cursor_geom
-    arcpy_col_lst = list(fc_fld_dict.values()) + [arcpy_cursor_geom]
-
-    # this prevents pyarrow from getting hung up
-    arcpy.env.autoCancelling = False
-
-    # set up so progress is communicated to user
-    arcpy.SetProgressorLabel("Importing rows...")
-
-    # variable to track completed count
-    added_cnt = 0
-
-    # variable to track fail count
-    fail_cnt = 0
-
-    # create a cursor for inserting rows
-    with arcpy.da.InsertCursor(
-        str(output_feature_class), arcpy_col_lst
-    ) as insert_cursor:
-        # flag for if at sample count and need to break out of loop
-        at_sample_count = False
-
-        # variable to track start time
-        start_time = time.time()
-
-        # get the total number of rows in the dataset using just one column
-        ds_row_cnt = dataset.read(columns=pa_col_lst[:1]).num_rows
-
-        logger.info(f"Starting to import {ds_row_cnt:,} rows from parquet data.")
-
-        # initialize the tqdm progress bar
-        tqdm_progressor = tqdm(total=ds_row_cnt, unit="rows", desc="Importing rows")
-
-        # create a table to batch through the data
-        pa_tbl = dataset.read(columns=pa_col_lst)
-
-        # iterate scanner batches
-        for batch in pa_tbl.to_batches(max_chunksize=30000):
-            # handle any complex data types, converting to strings, in the batch table
-            batch = pyarrow_utils.stringify_complex_columns(batch, complex_cols)
-
-            # pull the parquet data into a dict
-            pqt_pydict = batch.to_pydict()
-
-            # transpose the dictionary of lists into a list of dictionaries
-            dict_lst = [
-                dict(zip(pqt_pydict.keys(), values))
-                for values in zip(*pqt_pydict.values())
-            ]
-
-            # for every row index in the number of rows
-            for pqt_idx, row_pydict in enumerate(dict_lst):
-                # instantiate the row variable so error messages can be formatted.
-                row = None
-
-                # try to add the row
-                try:
-                    # populate the row dictionary with values from the partition dict to match the insert cursor columns
-                    row_dict = {k: row_pydict.get(k) for k in pa_col_lst}
-
-                    # create a row by plucking out the values from the parquet pydict in the correct order
-                    row = list(row_dict.values())
-
-                    # if the geometry is being generated from coordinate columns, create the coordinate tuple
-                    if geometry_format == "COORDINATES":
-                        geom = (
-                            row_pydict[geometry_column[0]],
-                            row_pydict[geometry_column[1]],
-                        )
-
-                        # add the geometry to the row
-                        row = row + [geom]
-
-                    # if geometry created from H3 index, create the geometry
-                    elif geometry_format == "H3":
-                        geom = h3_index_to_geometry(row_pydict[geometry_column])
-
-                        # add the geometry to the row
-                        row = row + [geom]
-
-                    # insert the row
-                    insert_cursor.insertRow(row)
-
-                    # update the completed count
-                    added_cnt += 1
-
-                    # update the tqdm progressor
-                    tqdm_progressor.update()
-
-                # if cannot add the row
-                except Exception as e:
-                    # handle case of having issues prior to even getting the row
-                    if row is None:
-                        logger.error(
-                            f"Could create row object for parquet row index {pqt_idx}.\npydict: {pqt_pydict}\n"
-                            f"row_dict: {row_dict}\n\nMessage: {e}"
-                        )
-                        raise
-
-                    else:
-                        # update the fail count
-                        fail_cnt += 1
-
-                        # make sure the reason is tracked
-                        logger.warning(
-                            f"Could not import row.\n\nContents:{row}\n\nMessage: {e}"
-                        )
-
-                # check of at sample count
-                if added_cnt == sample_count:
-                    at_sample_count = True
-                    break
-
-                # provide status updates every 1000 features, and provide an exit if cancelled
-                if added_cnt % 1000 == 0:
-                    if arcpy.env.isCancelled:
-                        break
-
-                    # find the elapsed time
-                    elapsed_time = time.time() - start_time
-
-                    # calculate the rate per hour
-                    rate = round(added_cnt / elapsed_time * 3600)
-
-                    # get the remaining count
-                    remaining_cnt = ds_row_cnt - added_cnt
-
-                    # calculate the per record time
-                    per_record_time = elapsed_time / added_cnt if added_cnt > 0 else 0
-
-                    # estimate the remaining time
-                    est_remain_time = timedelta(
-                        seconds=round(remaining_cnt * per_record_time)
-                    )
-
-                    # format remaining time as a string, even if more than a day
-                    if est_remain_time.days > 0:
-                        remain_str = f"{est_remain_time.days} days, {str(timedelta(seconds=est_remain_time.seconds))}"
-                    else:
-                        remain_str = str(timedelta(seconds=est_remain_time.seconds))
-
-                    # build the message
-                    msg = (
-                        f"Imported {added_cnt:,} rows at a rate of {rate:,} per hour. Estimated time "
-                        f"remaining: {remain_str}."
-                    )
-
-                    # set the progressor label
-                    arcpy.SetProgressorLabel(msg)
-
-                # provide messages every 10,000 features
-                # if added_cnt % 10000 == 0:
-                #     logger.info(msg)
-
-            # ensure next batch is not run if cancelled or only running a sample
-            if arcpy.env.isCancelled or at_sample_count:
-                break
 
     # declare success, and track failure if necessary
-    success_msg = f"Successfully imported {added_cnt:,} rows."
+    success_msg = f"Successfully imported {added_count:,} rows."
     arcpy.SetProgressorLabel(success_msg)
-    tqdm_progressor.close()
-    arcpy.ResetProgressor()
     logger.info(success_msg)
 
-    if fail_cnt > 0:
-        fail_msg = f"Failure count: {fail_cnt:,}"
-        logger.warning(fail_msg)
-
     # build spatial index if requested
-    if build_spatial_index:
+    if validation.build_spatial_index:
         arcpy.SetProgressorLabel("Building spatial index.")
         arcpy.management.AddSpatialIndex(str(output_feature_class))
         logger.info("Completed building spatial index.")
 
     # if compacting, do it
-    if compact:
+    if validation.compact:
         arcpy.SetProgressorLabel("Compacting data.")
         arcpy.management.Compact(str(output_feature_class.parent))
         logger.info("Successfully compacted data.")

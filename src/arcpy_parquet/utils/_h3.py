@@ -1,11 +1,43 @@
-import json
-from typing import Optional
+from __future__ import annotations
 
-import arcpy
+import json
+import importlib
+from typing import TYPE_CHECKING, Any, Optional
+
+from arcpy_parquet._errors import ArcPyUnavailableError
+
+if TYPE_CHECKING:
+    import arcpy
+
+
+def _get_arcpy() -> Any:
+    """Import ArcPy only for H3 operations that need ArcPy geometries.
+
+    Returns:
+        The imported ArcPy module.
+
+    Raises:
+        ArcPyUnavailableError: If ArcPy is not installed.
+    """
+    try:
+        return importlib.import_module("arcpy")
+    except ModuleNotFoundError as error:
+        raise ArcPyUnavailableError(
+            "H3 geometry conversion requires ArcPy from a supported, licensed "
+            "ArcGIS environment."
+        ) from error
 
 
 def _to_wgs84(geom: arcpy.Geometry) -> arcpy.Geometry:
-    """Project geometry to WGS84 when possible for H3 operations."""
+    """Project geometry to WGS 84 when possible for H3 operations.
+
+    Args:
+        geom: Input ArcPy geometry.
+
+    Returns:
+        The input geometry in WGS 84 where projection succeeds.
+    """
+    arcpy = _get_arcpy()
     sr = getattr(geom, "spatialReference", None)
     if sr and getattr(sr, "factoryCode", None) == 4326:
         return geom
@@ -15,8 +47,18 @@ def _to_wgs84(geom: arcpy.Geometry) -> arcpy.Geometry:
         return geom
 
 
-def _geometry_to_geojson(geom: arcpy.Geometry) -> dict:
-    """Convert ArcPy geometry to a GeoJSON-like mapping."""
+def _geometry_to_geojson(geom: arcpy.Geometry) -> dict[str, Any]:
+    """Convert ArcPy geometry to a GeoJSON-like mapping.
+
+    Args:
+        geom: ArcPy point, polyline, or polygon geometry.
+
+    Returns:
+        GeoJSON-like mapping of the geometry coordinates.
+
+    Raises:
+        ValueError: If the geometry type is unsupported.
+    """
     if hasattr(geom, "__geo_interface__"):
         return geom.__geo_interface__
 
@@ -50,16 +92,29 @@ def _geometry_to_geojson(geom: arcpy.Geometry) -> dict:
 
 
 def _line_cells_from_geojson(
-    line_geojson: dict, h3_module, h3_resolution: int
+    line_geojson: dict[str, Any], h3_module: Any, h3_resolution: int
 ) -> list[str]:
-    """Generate H3 cells intersecting a line or multiline."""
+    """Generate H3 cells intersecting a line or multiline.
+
+    Args:
+        line_geojson: GeoJSON-like LineString or MultiLineString mapping.
+        h3_module: Imported H3 module.
+        h3_resolution: H3 resolution from 0 through 15.
+
+    Returns:
+        Sorted H3 cell indexes covering the line.
+
+    Raises:
+        ValueError: If the geometry is not a line or multiline.
+    """
     if line_geojson["type"] == "LineString":
         line_groups = [line_geojson["coordinates"]]
     elif line_geojson["type"] == "MultiLineString":
         line_groups = line_geojson["coordinates"]
     else:
         raise ValueError(
-            f"Unsupported line GeoJSON type '{line_geojson['type']}' for H3 line export."
+            f"Unsupported line GeoJSON type '{line_geojson['type']}' "
+            "for H3 line export."
         )
 
     cells = set()
@@ -87,10 +142,23 @@ def _line_cells_from_geojson(
 def h3_value_from_geometry(
     geom: Optional[arcpy.Geometry],
     input_shape_type: str,
-    h3_module,
+    h3_module: Any,
     h3_resolution: int,
 ) -> Optional[str]:
-    """Convert geometry to H3 value(s) encoded as string."""
+    """Convert geometry to H3 value(s) encoded as a string.
+
+    Args:
+        geom: Input ArcPy geometry, or ``None`` for a null shape.
+        input_shape_type: ArcPy shape type name.
+        h3_module: Imported H3 module.
+        h3_resolution: H3 resolution from 0 through 15.
+
+    Returns:
+        A JSON string of cell indexes, one cell index, or ``None``.
+
+    Raises:
+        ValueError: If the ArcPy shape type is unsupported.
+    """
     if geom is None:
         return None
 
@@ -122,4 +190,6 @@ def h3_value_from_geometry(
         cells = sorted(h3_module.h3shape_to_cells(h3_shape, h3_resolution))
         return json.dumps(cells)
 
-    raise ValueError(f"Unsupported shape type '{input_shape_type}' for H3 export.")
+    raise ValueError(
+        f"Unsupported shape type '{input_shape_type}' for H3 export."
+    )

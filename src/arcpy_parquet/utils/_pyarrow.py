@@ -1,13 +1,14 @@
 import json
 from pathlib import Path
-from typing import Optional, Union, Literal
+from typing import TYPE_CHECKING, Any, Optional, Union, Literal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from osgeo import osr
-
 from arcpy_parquet.utils import get_logger
+
+if TYPE_CHECKING:
+    import arcpy
 
 # set up logging
 logger = get_logger(logger_name="arcpy_parquet.utils._pyarrow", level="DEBUG")
@@ -47,12 +48,36 @@ import_dtype_dict = {
 
 # dictionary for handling input geometry types
 geom_dict = {
-    "COORDINATES": {"geometry_type": "POINT", "has_m": "DISABLED", "has_z": "DISABLED"},
-    "H3": {"geometry_type": "POLYGON", "has_m": "DISABLED", "has_z": "DISABLED"},
-    "POINT": {"geometry_type": "POINT", "has_m": "DISABLED", "has_z": "DISABLED"},
-    "POINT M": {"geometry_type": "POINT", "has_m": "ENABLED", "has_z": "DISABLED"},
-    "POINT Z": {"geometry_type": "POINT", "has_m": "DISABLED", "has_z": "ENABLED"},
-    "POLYLINE": {"geometry_type": "POLYLINE", "has_m": "DISABLED", "has_z": "DISABLED"},
+    "COORDINATES": {
+        "geometry_type": "POINT",
+        "has_m": "DISABLED",
+        "has_z": "DISABLED",
+    },
+    "H3": {
+        "geometry_type": "POLYGON",
+        "has_m": "DISABLED",
+        "has_z": "DISABLED",
+    },
+    "POINT": {
+        "geometry_type": "POINT",
+        "has_m": "DISABLED",
+        "has_z": "DISABLED",
+    },
+    "POINT M": {
+        "geometry_type": "POINT",
+        "has_m": "ENABLED",
+        "has_z": "DISABLED",
+    },
+    "POINT Z": {
+        "geometry_type": "POINT",
+        "has_m": "DISABLED",
+        "has_z": "ENABLED",
+    },
+    "POLYLINE": {
+        "geometry_type": "POLYLINE",
+        "has_m": "DISABLED",
+        "has_z": "DISABLED",
+    },
     "POLYLINE M": {
         "geometry_type": "POLYLINE",
         "has_m": "ENABLED",
@@ -63,9 +88,21 @@ geom_dict = {
         "has_m": "DISABLED",
         "has_z": "ENABLED",
     },
-    "POLYGON": {"geometry_type": "POLYGON", "has_m": "DISABLED", "has_z": "DISABLED"},
-    "POLYGON M": {"geometry_type": "POLYGON", "has_m": "ENABLED", "has_z": "DISABLED"},
-    "POLYGON Z": {"geometry_type": "POLYGON", "has_m": "DISABLED", "has_z": "ENABLED"},
+    "POLYGON": {
+        "geometry_type": "POLYGON",
+        "has_m": "DISABLED",
+        "has_z": "DISABLED",
+    },
+    "POLYGON M": {
+        "geometry_type": "POLYGON",
+        "has_m": "ENABLED",
+        "has_z": "DISABLED",
+    },
+    "POLYGON Z": {
+        "geometry_type": "POLYGON",
+        "has_m": "DISABLED",
+        "has_z": "ENABLED",
+    },
     "MULTIPOINT": {
         "geometry_type": "MULTIPOINT",
         "has_m": "DISABLED",
@@ -136,7 +173,9 @@ def get_complex_columns(
         List of complex column names.
     """
     complex_cols = [
-        fld.name for fld in table_or_dataset.schema if pa.types.is_nested(fld.type)
+        fld.name
+        for fld in table_or_dataset.schema
+        if pa.types.is_nested(fld.type)
     ]
 
     logger.warning(f"Complex columns detected in dataset: {complex_cols}")
@@ -168,7 +207,8 @@ def stringify_complex_columns(
         complex_cols = [
             col
             for col in complex_columns
-            if col in table.schema.names and pa.types.is_nested(table[col].type)
+            if col in table.schema.names
+            and pa.types.is_nested(table[col].type)
         ]
 
     # if complex columns
@@ -185,7 +225,8 @@ def stringify_complex_columns(
             if col_name in complex_cols:
                 # convert complex column to string
                 arr = pa.array(
-                    [str(x.as_py()).encode("utf-8") for x in col], type=pa.string()
+                    [str(x.as_py()).encode("utf-8") for x in col],
+                    type=pa.string(),
                 )
 
             # if not a complex column, keep original
@@ -296,9 +337,12 @@ def get_partition_strings(
     if isinstance(dataset, (str, Path)):
         dataset_root = Path(dataset)
 
-    partition_dicts = get_partition_dicts(dataset, all_combinations=all_combinations)
+    partition_dicts = get_partition_dicts(
+        dataset, all_combinations=all_combinations
+    )
     partition_strings = [
-        partition_path_from_dict(partition_dict) for partition_dict in partition_dicts
+        partition_path_from_dict(partition_dict)
+        for partition_dict in partition_dicts
     ]
 
     if dataset_root is not None:
@@ -361,7 +405,7 @@ def partition_path_from_dict(partition_dict: dict) -> str:
     return partition_path
 
 
-def format_value(value) -> Union[int, str, float]:
+def format_value(value: Any) -> Any:
     """
     Format a value for use in a partition dictionary.
 
@@ -488,7 +532,9 @@ def get_geometry_type(geo_metadata: dict) -> str:
             f"LineString, MultiLineString, Polygon or MultiPolygon geometry types."
         )
     else:
-        raise ValueError("No geometry types were found for the primary_column.")
+        raise ValueError(
+            "No geometry types were found for the primary_column."
+        )
 
     return geometry_type
 
@@ -516,11 +562,17 @@ def get_spatial_reference(geo_metadata: dict) -> int:
         # if spatial reference is defined, try to use it
         if crs_id is not None:
             # if the crs is an OGC code
-            if crs_id.get("authority") == "OGC" and crs_id.get("code") == "CRS84":
+            if (
+                crs_id.get("authority") == "OGC"
+                and crs_id.get("code") == "CRS84"
+            ):
                 wkid = 4326
 
             # if the crs is an EPSG code
-            elif crs_id.get("authority") == "EPSG" and crs_id.get("code") is not None:
+            elif (
+                crs_id.get("authority") == "EPSG"
+                and crs_id.get("code") is not None
+            ):
                 wkid = int(crs_id.get("code"))
 
             # if the crs is any other OGC code, cannot look up in arcpy
@@ -683,7 +735,9 @@ def get_parquet_max_string_lengths(
 
     # identify string columns
     string_columns = [
-        field.name for field in dataset.schema if pa.types.is_string(field.type)
+        field.name
+        for field in dataset.schema
+        if pa.types.is_string(field.type)
     ]
 
     # initialize dictionary to store max lengths
@@ -740,7 +794,12 @@ def get_geoparquet_bbox(
 
     # get the bounding box for all the files, the entire parquet dataset
     coords_lst = list(
-        zip(*[geo.get("columns").get("geometry").get("bbox") for geo in geo_lst])
+        zip(
+            *[
+                geo.get("columns").get("geometry").get("bbox")
+                for geo in geo_lst
+            ]
+        )
     )
 
     min_coords = [min(coords) for coords in coords_lst[:2]]
@@ -808,6 +867,14 @@ def get_spatial_reference_projjson(
     wkt2_str = spatial_reference.exportToString("WKT2")
 
     # silence future warning, and ensure any issues encountered bubble up
+    try:
+        from osgeo import osr
+    except ModuleNotFoundError as error:
+        raise ImportError(
+            "Creating GeoParquet CRS metadata requires GDAL's osgeo package, "
+            "which is supplied by the supported ArcGIS environment."
+        ) from error
+
     osr.UseExceptions()
 
     # use OSGeo to convert the spatial reference to PROJJSON from WKT2
@@ -820,12 +887,32 @@ def get_spatial_reference_projjson(
 
 
 def get_geoparquet_header(
-    geometry_type: Literal["Point", "LineString", "Polygon"],
+    geometry_type: Literal[
+        "Point", "LineString", "Polygon", "Line", "Polyline"
+    ],
     encoding: Literal["WKB"] = "WKB",
     spatial_reference: Union[int, dict, "arcpy.SpatialReference"] = 4326,
     bounding_box: Optional[list[float]] = None,
     column_name: str = "geometry",
-) -> dict:
+) -> dict[str, Any]:
+    """Create GeoParquet metadata for a single geometry column.
+
+    Args:
+        geometry_type: Geometry type to declare. ``Line`` and ``Polyline`` are
+            normalized to ``LineString``.
+        encoding: Geometry encoding; only WKB is supported.
+        spatial_reference: CRS represented by an EPSG WKID, WKT, or ArcPy
+            spatial-reference object.
+        bounding_box: Optional four-value ``[min_x, min_y, max_x, max_y]``.
+        column_name: Name of the primary geometry column.
+
+    Returns:
+        GeoParquet metadata dictionary for the geometry column.
+
+    Raises:
+        ValueError: If the geometry type, CRS, or bounding box is invalid.
+        ImportError: If an ArcPy/GDAL conversion is required but unavailable.
+    """
     # account for linestring alias
     if geometry_type == "Line" or geometry_type == "Polyline":
         geometry_type = "LineString"
