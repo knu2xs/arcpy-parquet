@@ -27,6 +27,15 @@ The Python API also accepts a single GeoParquet file as import input. The
 toolbox's dataset input is a folder parameter, so use the Python API for
 single-file imports.
 
+## Source and installed toolbox
+
+The `.pyt` and its registered-tool XML help files in this directory are the
+canonical source. Package builds copy the `.pyt`, toolbox-level XML, and one
+XML file for each registered tool into
+`arcpy_parquet/esri/toolboxes/`, where ArcGIS Pro discovers the installed
+toolbox. Edit the canonical files here; do not maintain a separate packaged
+copy.
+
 ## API reference
 
 See the repository's [README](../README.md) for signatures, installation,

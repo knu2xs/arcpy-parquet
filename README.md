@@ -8,25 +8,34 @@ lifecycle behavior.
 
 ## Installation and prerequisites
 
-Install a specific, immutable GitHub commit in the Python environment used by
-ArcGIS Pro:
+ArcGIS Pro **3.5 or later** is required. Earlier Pro versions are unsupported.
+Do not install packages into the default `arcgispro-py3` environment: Pro
+manages it and it is read-only. Create a clone from the ArcGIS Pro Python
+Command Prompt:
 
 ```shell
-python -m pip install "git+https://github.com/knu2xs/arcpy-parquet.git@<full-commit-sha>"
+conda create --clone arcgispro-py3 --name arcpy-parquet-env
+conda activate arcpy-parquet-env
 ```
 
-For optional H3 input/output:
+Install from PyPI:
 
 ```shell
-python -m pip install "arcpy-parquet[h3] @ git+https://github.com/knu2xs/arcpy-parquet.git@<full-commit-sha>"
+python -m pip install arcpy-parquet
 ```
 
-The package declares its pip-installable dependencies (`pyarrow`, `pandas`,
-and `tqdm`). ArcPy, a supported ArcGIS installation, and valid Esri licensing
-are separate prerequisites supplied by the ArcGIS environment; ArcPy and Esri
-licensing are not ordinary pip dependencies. Install into a cloned ArcGIS Pro
-environment if additional Python dependencies are required. H3 support is
-optional and requires `h3-py` 4.x.
+Alternatively, install from the `knu2xs` conda channel:
+
+```shell
+conda install -c knu2xs -c esri -c conda-forge arcpy-parquet
+```
+
+In ArcGIS Pro, select `arcpy-parquet-env` as the active environment and restart
+Pro. The toolbox is installed with the package and appears under **System
+Toolboxes** as **ArcPy-Parquet-Tools**. The Python package depends on pandas,
+PyArrow and tqdm; ArcPy and Esri licensing are provided by ArcGIS Pro, not
+installed from PyPI or the conda channel. Optional H3 input/output requires
+`h3-py` 4.x and can be installed with `python -m pip install "arcpy-parquet[h3]"`.
 
 The package and metadata inspection API can be imported without ArcPy:
 
