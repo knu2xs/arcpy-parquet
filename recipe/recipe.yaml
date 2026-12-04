@@ -1,0 +1,48 @@
+context:
+  version: ${{ env.get("ARCPY_PARQUET_VERSION", default="1.0.0") }}
+
+package:
+  name: arcpy-parquet
+  version: ${{ version }}
+
+source:
+  path: ..
+
+build:
+  noarch: python
+  script:
+    - python -m pip install . --no-deps --no-build-isolation
+
+requirements:
+  host:
+    - hatchling >=1.26
+    - pip
+    - python >=3.11
+  run:
+    - pandas >=2.0
+    - pyarrow >=16.1
+    - python >=3.11
+    - tqdm >=4.66
+
+tests:
+  - python:
+      imports:
+        - arcpy_parquet
+        - pandas
+        - pyarrow
+        - tqdm
+      pip_check: false
+  - script:
+      - >-
+        python -c "from pathlib import Path; import arcpy_parquet; p =
+        Path(arcpy_parquet.__file__).parent / 'esri' / 'toolboxes';
+        assert (p / 'ArcPy-Parquet-Tools.pyt').is_file();
+        assert len(list(p.glob('*.pyt.xml'))) == 4"
+    requirements:
+      run:
+        - python >=3.11
+
+about:
+  summary: Conversion utilities for Parquet data using ArcPy.
+  license: Apache-2.0
+  repository: https://github.com/knu2xs/arcpy-parquet

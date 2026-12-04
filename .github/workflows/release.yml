@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          auto-activate-base: true
+          channels: conda-forge,defaults
+          channel-priority: true
+          python-version: "3.11"
+      - name: Install conda build and extraction tools
+        shell: bash -el {0}
+        run: conda install --yes --channel conda-forge rattler-build conda-package-handling
+      - name: Install Python build and test tools
+        shell: bash -el {0}
+        run: python -m pip install --upgrade build packaging pytest
+      - name: Build wheel and source distribution
+        shell: bash -el {0}
+        run: python -m build --sdist --wheel --outdir dist
+      - name: Verify wheel and source distribution
+        shell: bash -el {0}
+        run: python scripts/verify_distribution.py dist/*.whl dist/*.tar.gz
+      - name: Install wheel and test the installed package
+        shell: bash -el {0}
+        run: |
+          python -m pip install dist/*.whl
+          python -m pip check
+          python -m pytest testing/unit -q
+      - name: Validate tag version
+        id: version
+        shell: bash -el {0}
+        run: |
+          python -c 'import os; from packaging.version import Version; import arcpy_parquet; tag = os.environ["GITHUB_REF_NAME"]; version = arcpy_parquet.__version__; assert tag.startswith("v") and tag[1:] == version, f"Tag {tag!r} does not match package version {version!r}"; output = open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8"); output.write(f"version={version}\nprerelease={str(Version(version).is_prerelease).lower()}\n"); output.close()'
+      - name: Build and verify conda package
+        shell: bash -el {0}
+        env:
+          ARCPY_PARQUET_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          rattler-build build --recipe recipe -c esri -c conda-forge
+          package="$(find output -type f -name '*.conda' -print -quit)"
+          test -n "$package"
+          python -m conda_package_handling.cli extract "$package" --dest "$RUNNER_TEMP/conda-package"
+          python scripts/verify_distribution.py "$RUNNER_TEMP/conda-package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: |
+            dist/*
+            output/noarch/*.conda
+          if-no-files-found: error
+
+  publish-testpypi:
+    needs: build
+    if: needs.build.outputs.prerelease == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: artifacts
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: artifacts/dist
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    needs: build
+    if: needs.build.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: artifacts
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: artifacts/dist
+
+  publish-conda-dev:
+    needs: build
+    if: needs.build.outputs.prerelease == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: artifacts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Anaconda upload client
+        run: python -m pip install --upgrade anaconda-client
+      - name: Upload to the Anaconda dev label
+        env:
+          ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_KEY }}
+        run: |
+          test -n "$ANACONDA_API_KEY"
+          anaconda upload --token "$ANACONDA_API_KEY" --user knu2xs --label dev artifacts/output/noarch/*.conda
+
+  publish-conda-main:
+    needs: build
+    if: needs.build.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: artifacts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Anaconda upload client
+        run: python -m pip install --upgrade anaconda-client
+      - name: Upload to the Anaconda main label
+        env:
+          ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_KEY }}
+        run: |
+          test -n "$ANACONDA_API_KEY"
+          anaconda upload --token "$ANACONDA_API_KEY" --user knu2xs --label main artifacts/output/noarch/*.conda

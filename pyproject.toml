@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
 
 [project]
 name = "arcpy-parquet"
@@ -10,20 +10,46 @@ authors = [
 ]
 description = "Conversion utilities for Parquet data using ArcPy."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: Microsoft :: Windows",
 ]
 license = "Apache-2.0"
 dependencies = [
-  "pandas",
-  "pyarrow",
-  "tqdm",
+  "pandas>=2.0",
+  "pyarrow>=16.1",
+  "tqdm>=4.66",
 ]
+
+[project.urls]
+Homepage = "https://github.com/knu2xs/arcpy-parquet"
+Documentation = "https://knu2xs.github.io/arcpy-parquet/"
+Repository = "https://github.com/knu2xs/arcpy-parquet"
+Issues = "https://github.com/knu2xs/arcpy-parquet/issues"
 
 [project.optional-dependencies]
 h3 = ["h3>=4,<5"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["arcpy_parquet*"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/arcpy_parquet"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"arcgis/ArcPy-Parquet-Tools.pyt" = "arcpy_parquet/esri/toolboxes/ArcPy-Parquet-Tools.pyt"
+"arcgis/ArcPy-Parquet-Tools.pyt.xml" = "arcpy_parquet/esri/toolboxes/ArcPy-Parquet-Tools.pyt.xml"
+"arcgis/ArcPy-Parquet-Tools.CreateSchemaFile.pyt.xml" = "arcpy_parquet/esri/toolboxes/ArcPy-Parquet-Tools.CreateSchemaFile.pyt.xml"
+"arcgis/ArcPy-Parquet-Tools.FeatureClassToParquet.pyt.xml" = "arcpy_parquet/esri/toolboxes/ArcPy-Parquet-Tools.FeatureClassToParquet.pyt.xml"
+"arcgis/ArcPy-Parquet-Tools.GeoparquetToFeatureClass.pyt.xml" = "arcpy_parquet/esri/toolboxes/ArcPy-Parquet-Tools.GeoparquetToFeatureClass.pyt.xml"
+
+[tool.hatch.build.targets.sdist]
+include = ["/pyproject.toml", "/README.md", "/LICENSE", "/src/arcpy_parquet"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"arcgis/ArcPy-Parquet-Tools.pyt" = "arcgis/ArcPy-Parquet-Tools.pyt"
+"arcgis/ArcPy-Parquet-Tools.pyt.xml" = "arcgis/ArcPy-Parquet-Tools.pyt.xml"
+"arcgis/ArcPy-Parquet-Tools.CreateSchemaFile.pyt.xml" = "arcgis/ArcPy-Parquet-Tools.CreateSchemaFile.pyt.xml"
+"arcgis/ArcPy-Parquet-Tools.FeatureClassToParquet.pyt.xml" = "arcgis/ArcPy-Parquet-Tools.FeatureClassToParquet.pyt.xml"
+"arcgis/ArcPy-Parquet-Tools.GeoparquetToFeatureClass.pyt.xml" = "arcgis/ArcPy-Parquet-Tools.GeoparquetToFeatureClass.pyt.xml"
