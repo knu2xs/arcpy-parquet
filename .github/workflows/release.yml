@@ -121,7 +121,7 @@ jobs:
           ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_KEY }}
         run: |
           test -n "$ANACONDA_API_KEY"
-          anaconda upload --token "$ANACONDA_API_KEY" --user knu2xs --label dev artifacts/output/noarch/*.conda
+          anaconda -t "$ANACONDA_API_KEY" upload --user knu2xs --label dev artifacts/output/noarch/*.conda
 
   publish-conda-main:
     needs: build
@@ -144,4 +144,4 @@ jobs:
           ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_KEY }}
         run: |
           test -n "$ANACONDA_API_KEY"
-          anaconda upload --token "$ANACONDA_API_KEY" --user knu2xs --label main artifacts/output/noarch/*.conda
+          anaconda -t "$ANACONDA_API_KEY" upload --user knu2xs --label main artifacts/output/noarch/*.conda
