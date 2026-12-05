@@ -50,7 +50,7 @@ jobs:
         env:
           ARCPY_PARQUET_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          rattler-build build --recipe recipe -c esri -c conda-forge
+          rattler-build build --recipe recipe -c conda-forge
           package="$(find output -type f -name '*.conda' -print -quit)"
           test -n "$package"
           python -m conda_package_handling.cli extract "$package" --dest "$RUNNER_TEMP/conda-package"

@@ -50,7 +50,7 @@ In a clean Python environment with the build frontend available:
 
 ```shell
 python -m build
-python -m pip install --no-deps dist/arcpy_parquet-1.0.0-py3-none-any.whl
+python -m pip install --no-deps dist/arcpy_parquet-1.0.1-py3-none-any.whl
 python -m pip check
 python -m pytest testing/unit -v
 ```

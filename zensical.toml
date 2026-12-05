@@ -1,5 +1,5 @@
 [project]
-site_name = "ArcPy Parquet 1.0.0"
+site_name = "ArcPy Parquet 1.0.1"
 docs_dir = "docsrc/mkdocs"
 site_dir = "docs"
 repo_url = "https://github.com/knu2xs/arcpy-parquet/"

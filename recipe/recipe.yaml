@@ -1,5 +1,5 @@
 context:
-  version: ${{ env.get("ARCPY_PARQUET_VERSION", default="1.0.0") }}
+  version: ${{ env.get("ARCPY_PARQUET_VERSION", default="1.0.1") }}
 
 package:
   name: arcpy-parquet
