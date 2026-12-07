@@ -20,7 +20,7 @@ from ._errors import (
 )
 
 __title__ = "arcpy-parquet"
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 __author__ = "Joel McCune (https://github.com/knu2xs)"
 __license__ = "Apache 2.0"
 __copyright__ = "Copyright 2023 by Joel McCune (https://github.com/knu2xs)"

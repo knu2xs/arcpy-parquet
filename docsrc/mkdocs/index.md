@@ -1,7 +1,7 @@
 ---
 title: Home
 ---
-# arcpy-parquet 1.0.1
+# arcpy-parquet 1.0.2
 
 `arcpy-parquet` converts ArcGIS feature classes to Parquet/GeoParquet datasets
 and imports Parquet/GeoParquet files or datasets into ArcGIS feature classes.
